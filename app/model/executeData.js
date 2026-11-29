@@ -33,6 +33,7 @@ module.exports = (app) => {
   );
 
   ExecuteDataSchema.index({ createTime: 1, eid: 1 });
+  ExecuteDataSchema.index({ line: 1, active: 1, eid: -1, walletsExist: 1 });
   ExecuteDataSchema.index(
     { line: 1 },
     { name: "one_active_boss_per_line", unique: true, partialFilterExpression: { active: true } },

@@ -21,12 +21,12 @@ class ExecuteSwap extends BaseController {
 
   async generateWallets() {
     const { ctx } = this;
-    const { line, isOld = false } = ctx.request.body;
-    if (typeof isOld !== "boolean") {
-      throw new Error("isOld must be a boolean");
+    const { line, isOld = false, reuseLineWallets = false } = ctx.request.body;
+    if (typeof isOld !== "boolean" || typeof reuseLineWallets !== "boolean") {
+      throw new Error("isOld and reuseLineWallets must be booleans");
     }
     if (line) {
-      const res = await ctx.service.executeSwap.generateWallets(line, isOld);
+      const res = await ctx.service.executeSwap.generateWallets(line, isOld, reuseLineWallets);
       this.success(res);
     } else {
       throw new Error("Params error");

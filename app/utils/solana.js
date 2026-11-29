@@ -406,7 +406,7 @@ async function transferSol(
   from,
   wallets,
   amounts,
-  { throwOnError = false } = {},
+  { throwOnError = false, beforeSend } = {},
 ) {
   console.log(
     "transferSol",
@@ -434,6 +434,7 @@ async function transferSol(
     const transferTx = new VersionedTransaction(transferMessage);
     transferTx.sign([from]);
 
+    await beforeSend?.();
     try {
       const signature = await connection.sendTransaction(transferTx, {
         skipPreflight: false,

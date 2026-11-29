@@ -4,7 +4,7 @@ module.exports = (app) => {
 
   const WalletSchema = new Schema(
     {
-      address: { type: String, unique: true },
+      address: { type: String, unique: true, required: true },
       privateKey: { type: String },
       walletAddressId: { type: Schema.Types.ObjectId, index: true },
       wid: { type: Number },
@@ -13,7 +13,12 @@ module.exports = (app) => {
         get: (value) => (value == null ? value : Number(value)),
       },
       isActive: { type: Boolean, default: true },
-      createTime: { type: Date },
+      createTime: { type: Date, default: Date.now },
+      reusedFromEid: {
+        type: Schema.Types.BigInt,
+        get: (value) => (value == null ? value : Number(value)),
+      },
+      reusedFromWid: { type: Number },
     },
     { toJSON: { getters: true }, toObject: { getters: true } },
   );

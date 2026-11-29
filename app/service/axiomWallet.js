@@ -231,6 +231,31 @@ async function runWithConcurrency(items, worker, concurrency) {
 }
 
 class AxiomWalletService extends Service {
+  async getWalletsForExecuteBatches(eids) {
+    if (eids.length === 0) return [];
+    const [wallets, walletHistory] = await Promise.all([
+      this.ctx.model.ExecuteWallet.find(
+        {
+          eid: { $in: eids },
+          address: { $exists: true, $ne: "" },
+        },
+        { address: 1, eid: 1, isActive: 1 },
+      ).lean(),
+      this.ctx.model.ExecuteWalletHistory.find(
+        {
+          eid: { $in: eids },
+          address: { $exists: true, $ne: "" },
+        },
+        { address: 1, eid: 1 },
+      ).lean(),
+    ]);
+    const byBatchAndAddress = new Map();
+    for (const wallet of [...walletHistory.map((item) => ({ ...item, isActive: false })), ...wallets]) {
+      byBatchAndAddress.set(`${wallet.eid}:${wallet.address}`, wallet);
+    }
+    return [...byBatchAndAddress.values()];
+  }
+
   async getAxiomWallets({ startTime, endTime, eid } = {}) {
     const scanStartedAt = Date.now();
     const start = parseTime(startTime, "startTime");
@@ -268,19 +293,7 @@ class AxiomWalletService extends Service {
       ),
     ];
 
-    const wallets = eids.length
-      ? await this.ctx.model.ExecuteWallet.find(
-          {
-            eid: { $in: eids },
-            address: { $exists: true, $ne: "" },
-          },
-          {
-            address: 1,
-            eid: 1,
-            isActive: 1,
-          },
-        ).lean()
-      : [];
+    const wallets = await this.getWalletsForExecuteBatches(eids);
     const appData = await this.ctx.model.AppData.findOne(
       {},
       { receiveAddress: 1 },
@@ -367,19 +380,7 @@ class AxiomWalletService extends Service {
           .filter((item) => Number.isInteger(item)),
       ),
     ];
-    const wallets = eids.length
-      ? await this.ctx.model.ExecuteWallet.find(
-          {
-            eid: { $in: eids },
-            address: { $exists: true, $ne: "" },
-          },
-          {
-            address: 1,
-            eid: 1,
-            isActive: 1,
-          },
-        ).lean()
-      : [];
+    const wallets = await this.getWalletsForExecuteBatches(eids);
     const appData = await this.ctx.model.AppData.findOne(
       {},
       { receiveAddress: 1 },

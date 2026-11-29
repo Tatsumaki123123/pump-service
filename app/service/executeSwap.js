@@ -42,8 +42,6 @@ const {
 const { sleep, retryAsync } = require("../utils/utils");
 const { getRaydiumCpmmPoolId } = require("../utils/raydium");
 
-const BOSS_MIN_AMOUNT = 0;
-
 // 内盘「有没有非 WSOL 池」需要扫一次链上 getProgramAccounts，不算便宜。
 // 同一个 token 反复 checkToken 时复用结果，避免重复扫链。
 const PUMP_QUOTE_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -356,83 +354,122 @@ class ExecuteSwap extends Service {
     return this.ctx.service.bossLifecycle.generate(lastExecuteData.line, 1, false, recoverOnly);
   }
 
-  /**
-   * Step 2, generateWallets
-   * 生成一批新的地址
-   */
-  async generateWallets(line, isOld = false) {
+  /** Step 2: generate, allocate, or reuse execution wallets. */
+  async generateWallets(line, isOld = false, reuseLineWallets = false) {
+    if (isOld === true && reuseLineWallets === true) {
+      throw new Error("isOld and reuseLineWallets cannot both be true");
+    }
     return this.withBossFundsLock(line, (assertLock) =>
-      this.generateWalletsUnderLock(line, isOld, assertLock),
+      this.generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets),
     );
   }
 
-  async generateWalletsUnderLock(line, isOld, assertLock) {
-    if (isOld === true) {
-      return this.generateWalletsFromAddressPool(line, assertLock);
-    }
-
+  async generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets = false) {
     const { ctx } = this;
-
     const executeData = await this.getExecuteData(line);
-
     if (!executeData) throw new Error("No active boss; fund the pending boss and call start first");
 
-    const boss = Keypair.fromSecretKey(bs58.decode(executeData.privateKey));
-    const balance = await connection.getBalance(boss.publicKey);
-
-    const isTest = line === 10000;
-
-    const bossMinAmount = BOSS_MIN_AMOUNT;
-    if (balance / LAMPORTS_PER_SOL < bossMinAmount) {
-      throw new Error(`Boss balance is not enough`);
-    }
     const walletConfig = await this.getWalletConfig(line);
-    if (walletConfig && executeData) {
-      const wallets = [];
-      const amounts = [];
-      if (executeData.walletsExist) {
-        const walletData = await this.getWallets(line);
-        for (let index = 0; index < walletData.length; index++) {
-          const item = walletData[index];
-          const config = walletConfig[index];
-          if (!config) {
-            throw new Error(`walletConfig missing for wallet index ${index}`);
-          }
-          const balance = await connection.getBalance(item.publicKey);
-          if (balance === 0) {
-            wallets.push(item.publicKey);
-            amounts.push(config.transferAmount);
-          }
-        }
-      } else {
-        const dbData = walletConfig.map((item, index) => {
-          const keypair = Keypair.generate();
-          wallets.push(keypair.publicKey);
-          amounts.push(walletConfig[index].transferAmount);
-          return {
-            wid: index + 1,
-            address: keypair.publicKey.toBase58(),
-            privateKey: bs58.encode(keypair.secretKey),
-            eid: executeData.eid,
-          };
-        });
-        fs.writeFileSync("keypair.json", JSON.stringify(dbData));
-        const res = await ctx.model.ExecuteWallet.insertMany(dbData);
-      }
-
-      if (wallets.length === 0) {
-        throw new Error("no wallet to transfer");
-      }
-      await assertLock();
-      await transferSol(connection, boss, wallets, amounts);
-      await ctx.model.ExecuteData.updateOne(
-        { eid: executeData.eid },
-        { walletsExist: true },
-      );
-      return true;
-    } else {
-      throw new Error("generateWallet data error");
+    if (!Array.isArray(walletConfig) || walletConfig.length === 0) {
+      throw new Error("walletConfig is empty");
     }
+    const amounts = walletConfig.map((item, index) => {
+      const amount = Number(item.transferAmount);
+      if (!Number.isFinite(amount) || amount < 0) {
+        throw new Error(`Invalid transferAmount for wallet index ${index}`);
+      }
+      return amount;
+    });
+    const boss = Keypair.fromSecretKey(bs58.decode(executeData.privateKey));
+    if (executeData.walletsExist) {
+      return this.refillExecuteWallets(executeData, boss, amounts, assertLock);
+    }
+    if (await ctx.model.ExecuteWallet.exists({ eid: executeData.eid }).read("primary")) {
+      throw new Error("wallets already exist for this execute batch; reconcile funding before retrying");
+    }
+
+    if (reuseLineWallets === true) {
+      return this.generateWalletsFromLineHistory(executeData, boss, amounts, assertLock);
+    }
+    if (isOld === true) {
+      return this.generateWalletsFromAddressPool(line, executeData, boss, amounts, assertLock);
+    }
+
+    const dbData = amounts.map((_, index) => {
+      const keypair = Keypair.generate();
+      return {
+        wid: index + 1,
+        address: keypair.publicKey.toBase58(),
+        privateKey: bs58.encode(keypair.secretKey),
+        eid: executeData.eid,
+        createTime: new Date(),
+      };
+    });
+    fs.writeFileSync("keypair.json", JSON.stringify(dbData));
+    await assertLock();
+    await ctx.model.ExecuteWallet.insertMany(dbData, { writeConcern: { w: 1, j: true } });
+    return this.fundExecuteWallets(executeData, boss, dbData, amounts, assertLock);
+  }
+
+  async fundExecuteWallets(executeData, boss, wallets, amounts, assertLock) {
+    await assertLock();
+    await transferSol(connection, boss, wallets.map((wallet) => new PublicKey(wallet.address)), amounts, {
+      throwOnError: true,
+      beforeSend: assertLock,
+    });
+    await assertLock();
+    const result = await this.ctx.model.ExecuteData.updateOne(
+      { eid: executeData.eid, active: true },
+      { $set: { walletsExist: true } },
+      { writeConcern: { w: 1, j: true } },
+    );
+    if (result.matchedCount !== 1) {
+      throw new Error("Execute batch changed after wallet funding; reconcile before retrying");
+    }
+    return true;
+  }
+
+  async refillExecuteWallets(executeData, boss, amounts, assertLock) {
+    const { ExecuteWallet, ExecuteWalletAddress } = this.ctx.model;
+    const walletData = await ExecuteWallet.find({
+      eid: executeData.eid,
+      isActive: true,
+    }).select("address recycledAt walletAddressId").sort({ wid: 1, _id: 1 }).read("primary").lean();
+    const wallets = [];
+    const transferAmounts = [];
+    for (const [index, wallet] of walletData.entries()) {
+      if (index >= amounts.length) {
+        throw new Error(`walletConfig missing for wallet index ${index}`);
+      }
+      const publicKey = new PublicKey(wallet.address);
+      if (!await this.isExecuteWalletEmpty(publicKey)) {
+        continue;
+      }
+      wallets.push(publicKey);
+      transferAmounts.push(amounts[index]);
+    }
+    if (wallets.length === 0) throw new Error("no wallet to transfer");
+
+    await assertLock();
+    if (wallets.length > 0) {
+      await transferSol(connection, boss, wallets, transferAmounts, {
+        throwOnError: true,
+        beforeSend: assertLock,
+      });
+      await assertLock();
+    }
+    const walletAddresses = wallets.map((wallet) => wallet.toBase58());
+    if (walletAddresses.length > 0) {
+      await ExecuteWalletAddress.updateMany(
+        {
+          address: { $in: walletAddresses },
+          useEid: executeData.eid,
+          status: { $in: ["in_use", "ended"] },
+        },
+        { $set: { status: "in_use", useTime: new Date() }, $unset: { endTime: 1 } },
+      );
+    }
+    return true;
   }
 
   async generateWalletAddresses(num) {
@@ -549,72 +586,213 @@ class ExecuteSwap extends Service {
     };
   }
 
-  async generateWalletsFromAddressPool(line, assertLock) {
-    const { ctx } = this;
-    const executeData = await this.getExecuteData(line);
-    if (!executeData) throw new Error("execute data not found");
+  async isExecuteWalletEmpty(publicKey) {
+    // transferAllSol deliberately retains the base 5,000-lamport fee reserve.
+    if (await connection.getBalance(publicKey, "confirmed") > 5000) return false;
+    const accounts = await Promise.all([TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].map((programId) =>
+      connection.getParsedTokenAccountsByOwner(publicKey, { programId }, "confirmed"),
+    ));
+    return accounts.every(({ value }) => value.every(({ account }) =>
+      account.data?.parsed?.info?.tokenAmount?.amount === "0",
+    ));
+  }
 
-    const walletConfig = await this.getWalletConfig(line);
-    if (!Array.isArray(walletConfig) || walletConfig.length === 0) {
-      throw new Error("walletConfig is empty");
-    }
-    const amounts = walletConfig.map((item, index) => {
-      const amount = Number(item.transferAmount);
-      if (!Number.isFinite(amount) || amount < 0) {
-        throw new Error(`Invalid transferAmount for wallet index ${index}`);
-      }
-      return amount;
-    });
-    const boss = Keypair.fromSecretKey(bs58.decode(executeData.privateKey));
-    if (executeData.walletsExist) {
-      const walletData = await this.getWallets(line);
-      const wallets = [];
-      const transferAmounts = [];
-      for (let index = 0; index < walletData.length; index++) {
-        const wallet = walletData[index];
-        if (!walletConfig[index]) {
-          throw new Error(`walletConfig missing for wallet index ${index}`);
-        }
-        const balance = await connection.getBalance(wallet.publicKey);
-        if (balance === 0) {
-          wallets.push(wallet.publicKey);
-          transferAmounts.push(amounts[index]);
-        }
-      }
-      if (wallets.length === 0) throw new Error("no wallet to transfer");
-
+  async generateWalletsFromLineHistory(executeData, boss, amounts, assertLock) {
+    const { ExecuteWallet, ExecuteWalletHistory, ExecuteWalletAddress, ExecuteData } = this.ctx.model;
+    const { line, eid } = executeData;
+    const histories = await ExecuteWalletHistory.find({
+      line,
+      active: false,
+      recycledAt: { $type: "date" },
+      reusedByEid: { $exists: false },
+    }).sort({ eid: -1, recycledAt: -1, wid: 1, _id: 1 }).read("primary").lean();
+    const candidates = [];
+    for (const history of histories) {
       await assertLock();
-      await transferSol(connection, boss, wallets, transferAmounts, {
-        throwOnError: true,
-      });
-      await ctx.model.ExecuteWalletAddress.updateMany(
-        {
-          address: { $in: wallets.map((wallet) => wallet.toBase58()) },
-          useEid: executeData.eid,
-          status: { $in: ["in_use", "ended"] },
-        },
-        {
-          $set: { status: "in_use", useTime: new Date() },
-          $unset: { endTime: 1 },
-        },
-      );
-      return true;
+      const walletId = history.sourceExecuteWalletId;
+      if (!walletId || !history.privateKey) continue;
+      const keypair = Keypair.fromSecretKey(bs58.decode(history.privateKey));
+      if (keypair.publicKey.toBase58() !== history.address) {
+        throw new Error(`Wallet ${history.address} private key does not match its address`);
+      }
+      if (history.address === boss.publicKey.toBase58() || !await this.isExecuteWalletEmpty(keypair.publicKey)) continue;
+      if (history.walletAddressId && !await ExecuteWalletAddress.exists({
+        _id: history.walletAddressId,
+        address: history.address,
+        status: "ended",
+        useLine: line,
+        useEid: history.eid,
+      }).read("primary")) continue;
+      candidates.push(history);
+      if (candidates.length === amounts.length) break;
+    }
+    if (candidates.length < amounts.length) {
+      throw new Error(`Not enough recycled wallets for line ${line}: need ${amounts.length}, found ${candidates.length}`);
     }
 
-    const existingWalletCount = await ctx.model.ExecuteWallet.countDocuments({
-      eid: executeData.eid,
-    });
-    if (existingWalletCount > 0) {
-      throw new Error("wallets already exist for this execute batch");
-    }
+    const now = new Date();
+    const writeOptions = { writeConcern: { w: 1, j: true } };
+    const claimedHistories = [];
+    const assignedWallets = [];
+    const restoreClaim = async (history, wid) => {
+      const restoreErrors = [];
+      try {
+        const walletRestore = await ExecuteWallet.updateOne(
+          {
+            _id: history.sourceExecuteWalletId,
+            address: history.address,
+            $or: [
+              { eid, isActive: true },
+              { eid: history.eid, isActive: false },
+            ],
+          },
+          {
+            $set: {
+              eid: history.eid,
+              wid: history.wid,
+              isActive: false,
+              createTime: history.createTime,
+              privateKey: history.privateKey,
+              ...(history.walletAddressId ? { walletAddressId: history.walletAddressId } : {}),
+            },
+            $unset: { reusedFromEid: 1, reusedFromWid: 1 },
+          },
+          writeOptions,
+        );
+        if (walletRestore.matchedCount !== 1) {
+          throw new Error(`Could not restore canonical wallet row for ${history.address}`);
+        }
+      } catch (error) {
+        restoreErrors.push(error);
+      }
+      if (history.walletAddressId) {
+        try {
+          const poolRestore = await ExecuteWalletAddress.updateOne(
+            { _id: history.walletAddressId, address: history.address, status: "in_use", useEid: eid },
+            {
+              $set: { status: "ended", useEid: history.eid, endTime: history.recycledAt },
+              $unset: { useTime: 1 },
+            },
+            writeOptions,
+          );
+          if (poolRestore.matchedCount !== 1) {
+            throw new Error(`Could not restore address-pool state for ${history.address}`);
+          }
+        } catch (error) {
+          restoreErrors.push(error);
+        }
+      }
+      if (restoreErrors.length === 0) {
+        try {
+          const historyRestore = await ExecuteWalletHistory.updateOne(
+            { _id: history._id, reusedByEid: eid, reusedByWid: wid },
+            { $unset: { reusedByEid: 1, reusedByWid: 1 } },
+            writeOptions,
+          );
+          if (historyRestore.matchedCount !== 1) {
+            throw new Error(`Could not release history claim for ${history.address}`);
+          }
+        } catch (error) {
+          restoreErrors.push(error);
+        }
+      }
+      if (restoreErrors.length > 0) {
+        throw new Error(restoreErrors.map((error) => error.message).join("; "));
+      }
+    };
 
+    try {
+      for (const [index, history] of candidates.entries()) {
+        await assertLock();
+        const wid = index + 1;
+        const claimed = await ExecuteWalletHistory.updateOne(
+          { _id: history._id, active: false, recycledAt: history.recycledAt, reusedByEid: { $exists: false } },
+          { $set: { reusedByEid: eid, reusedByWid: wid } },
+          writeOptions,
+        );
+        if (claimed.matchedCount !== 1) {
+          throw new Error("Historical wallet claim changed; reconcile before retrying");
+        }
+        claimedHistories.push({ history, wid });
+
+        if (history.walletAddressId) {
+          const updated = await ExecuteWalletAddress.updateOne(
+            { _id: history.walletAddressId, address: history.address, status: "ended", useLine: line, useEid: history.eid },
+            { $set: { status: "in_use", useEid: eid, useTime: now }, $unset: { endTime: 1 } },
+            writeOptions,
+          );
+          if (updated.matchedCount !== 1) {
+            throw new Error("Historical wallet pool claim changed; reconcile before retrying");
+          }
+        }
+
+        // ExecuteWallet.address is globally unique. Reuse the canonical wallet row
+        // in place; ExecuteWalletHistory retains the old batch association.
+        const updatedWallet = await ExecuteWallet.updateOne(
+          {
+            _id: history.sourceExecuteWalletId,
+            address: history.address,
+            eid: history.eid,
+            wid: history.wid,
+            isActive: false,
+          },
+          {
+            $set: {
+              eid,
+              wid,
+              isActive: true,
+              createTime: now,
+              privateKey: history.privateKey,
+              ...(history.walletAddressId ? { walletAddressId: history.walletAddressId } : {}),
+              reusedFromEid: history.eid,
+              reusedFromWid: history.wid,
+            },
+          },
+          writeOptions,
+        );
+        if (updatedWallet.matchedCount !== 1) {
+          throw new Error("Canonical wallet row changed; reconcile before retrying");
+        }
+        assignedWallets.push({ address: history.address, wid });
+      }
+      await assertLock();
+    } catch (error) {
+      let compensationError;
+      for (const { history, wid } of claimedHistories.reverse()) {
+        try {
+          await restoreClaim(history, wid);
+        } catch (restoreError) {
+          compensationError ||= restoreError;
+        }
+      }
+      if (compensationError) {
+        throw new Error(
+          `Wallet reuse failed and compensation needs reconciliation: ${error.message}; ${compensationError.message}`,
+        );
+      }
+      throw error;
+    }
+    await this.fundExecuteWallets(executeData, boss, assignedWallets, amounts, assertLock);
+    const batchUpdate = await ExecuteData.updateOne(
+      { eid, active: true },
+      { $set: { walletsExist: true } },
+      writeOptions,
+    );
+    if (batchUpdate.matchedCount !== 1) {
+      throw new Error("Execute batch changed after wallet funding; reconcile before retrying");
+    }
+    return true;
+  }
+
+  async generateWalletsFromAddressPool(line, executeData, boss, amounts, assertLock) {
+    const { ctx } = this;
     const candidates = await ctx.model.ExecuteWalletAddress.find({ status: "unused" })
       .sort({ createTime: 1, _id: 1 })
-      .limit(walletConfig.length)
+      .limit(amounts.length)
       .lean();
-    if (candidates.length < walletConfig.length) {
+    if (candidates.length < amounts.length) {
       throw new Error(
-        `Not enough unused wallet addresses: need ${walletConfig.length}, found ${candidates.length}`,
+        `Not enough unused wallet addresses: need ${amounts.length}, found ${candidates.length}`,
       );
     }
 
@@ -655,7 +833,7 @@ class ExecuteSwap extends Service {
       throw error;
     }
 
-    if (claimed.length !== walletConfig.length) {
+    if (claimed.length !== amounts.length) {
       await releaseClaimed();
       throw new Error("Wallet addresses were claimed concurrently; retry generateWallets");
     }
@@ -666,9 +844,10 @@ class ExecuteSwap extends Service {
       privateKey: item.privateKey,
       walletAddressId: item._id,
       eid: executeData.eid,
+      createTime: now,
     }));
     try {
-      await ctx.model.ExecuteWallet.insertMany(dbData);
+      await ctx.model.ExecuteWallet.insertMany(dbData, { writeConcern: { w: 1, j: true } });
     } catch (error) {
       await ctx.model.ExecuteWallet.deleteMany({
         eid: executeData.eid,
@@ -678,18 +857,8 @@ class ExecuteSwap extends Service {
       throw error;
     }
 
-    const wallets = claimed.map((item) => new PublicKey(item.address));
-
     // Keep addresses reserved if transfer confirmation fails; retrying could double-fund them.
-    await assertLock();
-    await transferSol(connection, boss, wallets, amounts, {
-      throwOnError: true,
-    });
-    await ctx.model.ExecuteData.updateOne(
-      { eid: executeData.eid },
-      { $set: { walletsExist: true } },
-    );
-    return true;
+    return this.fundExecuteWallets(executeData, boss, dbData, amounts, assertLock);
   }
 
   async transferSolToWallets(line) {
@@ -715,58 +884,98 @@ class ExecuteSwap extends Service {
     return this.withBossFundsLock(
       line,
       (assertLock) => this.recycleSolUnderLock(line, force, assertLock),
-      { skipLock: force === true },
     );
   }
 
   async recycleSolUnderLock(line, force, assertLock) {
     console.log(chalk.green("Ended：recycle"));
     const { ctx } = this;
-    const wallets = await this.getWallets(line, true);
+    // Only recycle active wallets; repeated calls must not rewrite history.
+    const wallets = await this.getWallets(line);
     const executeData = await this.getExecuteData(line);
 
-    if (wallets && executeData) {
-      const fun = async (wallet) => {
-        const res = await closeAllTokenAccounts(connection, wallet.keypair, force);
-
-        console.log(
-          chalk.green("transfer sol", wallet.address, executeData.bossAddress),
-        );
-        await assertLock();
-        await transferAllSol(
-          connection,
-          wallet.keypair,
-          new PublicKey(executeData.bossAddress),
-        );
-      };
-
-      for (const wallet of wallets) {
-        await fun(wallet);
-      }
-
-      const assignedWallets = await ctx.model.ExecuteWallet.find({
-        eid: executeData.eid,
-        walletAddressId: { $ne: null },
-      }).select("walletAddressId").lean();
-      const walletAddressIds = assignedWallets
-        .map((wallet) => wallet.walletAddressId)
-        .filter(Boolean);
-      if (walletAddressIds.length > 0) {
-        await ctx.model.ExecuteWalletAddress.updateMany(
-          {
-            _id: { $in: walletAddressIds },
-            status: "in_use",
-            useEid: executeData.eid,
-          },
-          { $set: { status: "ended", endTime: new Date() } },
-        );
-      }
-
-      // const res = await Promise.all(arr);
-      return true;
-    } else {
+    if (!executeData) {
       console.log(chalk.yellow("No wallet."));
+      return;
     }
+
+    for (const wallet of wallets || []) {
+      await closeAllTokenAccounts(connection, wallet.keypair, force);
+      console.log(chalk.green("transfer sol", wallet.address, executeData.bossAddress));
+      await assertLock();
+      await transferAllSol(
+        connection,
+        wallet.keypair,
+        new PublicKey(executeData.bossAddress),
+        0,
+        assertLock,
+      );
+      if (!await this.isExecuteWalletEmpty(wallet.keypair.publicKey)) {
+        throw new Error(`Wallet ${wallet.address} still contains assets; it cannot be marked recycled`);
+      }
+
+      const currentWallet = await ctx.model.ExecuteWallet.findOne({
+        eid: executeData.eid,
+        address: wallet.address,
+        isActive: true,
+      }).read("primary").lean();
+      if (!currentWallet) throw new Error(`Wallet ${wallet.address} disappeared during recycle`);
+      const now = new Date();
+
+      const historyKey = {
+        sourceExecuteWalletId: currentWallet._id,
+        eid: executeData.eid,
+        line,
+        wid: currentWallet.wid,
+      };
+      const poolRecord = await ctx.model.ExecuteWalletAddress.findOneAndUpdate(
+        { address: wallet.address },
+        {
+          $set: {
+            privateKey: bs58.encode(wallet.keypair.secretKey),
+            status: "ended",
+            useEid: executeData.eid,
+            useLine: line,
+            endTime: now,
+          },
+          $setOnInsert: { createTime: currentWallet.createTime || now },
+        },
+        { new: true, upsert: true, writeConcern: { w: 1, j: true } },
+      ).lean();
+      await assertLock();
+      const savedHistory = await ctx.model.ExecuteWalletHistory.findOneAndUpdate(
+        historyKey,
+        {
+          $set: {
+            address: wallet.address,
+            privateKey: bs58.encode(wallet.keypair.secretKey),
+            active: false,
+            createTime: currentWallet.createTime || now,
+            recycledAt: now,
+            walletAddressId: poolRecord._id,
+          },
+        },
+        { new: true, upsert: true, writeConcern: { w: 1, j: true } },
+      ).lean();
+      await assertLock();
+      const result = await ctx.model.ExecuteWallet.updateOne(
+        { _id: currentWallet._id, eid: executeData.eid },
+        { $set: { isActive: false } },
+        { writeConcern: { w: 1, j: true } },
+      );
+      if (result.matchedCount !== 1) {
+        throw new Error(`Could not mark recycled wallet ${wallet.address} inactive`);
+      }
+      // Save the canonical history row id on the recycled record for audits.
+      if (savedHistory?._id && currentWallet.walletAddressId !== poolRecord._id) {
+        await ctx.model.ExecuteWallet.updateOne(
+          { _id: currentWallet._id, eid: executeData.eid },
+          { $set: { walletAddressId: poolRecord._id } },
+          { writeConcern: { w: 1, j: true } },
+        );
+      }
+    }
+    return true;
   }
 
   /**
@@ -1134,43 +1343,41 @@ class ExecuteSwap extends Service {
 
   async sellTokenByWallet(tid, walletAddress, percent = 100) {
     const { ctx } = this;
+    const sellPercent = Number(percent);
+    if (
+      (typeof percent !== "number" && typeof percent !== "string") ||
+      !Number.isFinite(sellPercent) ||
+      sellPercent <= 0 ||
+      sellPercent > 100
+    ) {
+      throw new Error("sell percent must be greater than 0 and less than or equal to 100");
+    }
     const tokenInfo = await ctx.model.ExecuteToken.findOne({ tid: tid });
     if (!tokenInfo) {
       throw new Error("Token  not checked");
     }
     const token = tokenInfo.token;
-    console.log(chalk.green(`Step 4: Selling ${token}, `));
-    const wallets = await this.getWalletsWithSellConfig(
-      tokenInfo.line,
-      "all",
-      percent,
-    );
-    const wallet = wallets.find(
-      (item) => item.publicKey.toBase58() === walletAddress,
-    );
-    if (wallet) {
-      const wallets = [wallet];
-      if (tokenInfo.amm === RAYDIUM_CPMM_NAME) {
-        const res = await ctx.service.raydiumCpmm.batchSellToken(
-          token,
-          wallets,
-        );
-      } else if (tokenInfo.amm === PUMP_AMM_NAME) {
-        const res = await ctx.service.pumpAMM.batchSellToken(
-          token,
-          wallets,
-          "",
-          percent,
-        );
-      } else if (tokenInfo.amm === PUMP_FUN_NAME) {
-        const res = await ctx.service.pumpfun.batchSellToken(token, wallets);
-      } else {
-        throw new Error("Not amm");
-      }
-      return true;
-    } else {
-      throw new Error("There are not wallets to sell");
+    console.log(chalk.green(`Step 4: Selling ${token} by wallet`));
+    if (typeof walletAddress !== "string" || !walletAddress.trim()) {
+      throw new Error("walletAddress must be a non-empty string");
     }
+    const sellRatio = this.normalizeSellRatio(sellPercent / 100);
+    const wallet = await this.getWalletWithSellConfig(
+      tokenInfo.line,
+      walletAddress,
+      sellRatio,
+    );
+    const wallets = [wallet];
+    if (tokenInfo.amm === RAYDIUM_CPMM_NAME) {
+      await ctx.service.raydiumCpmm.batchSellToken(token, wallets, "", sellPercent);
+    } else if (tokenInfo.amm === PUMP_AMM_NAME) {
+      await ctx.service.pumpAMM.batchSellToken(token, wallets, "", sellPercent);
+    } else if (tokenInfo.amm === PUMP_FUN_NAME) {
+      await ctx.service.pumpfun.batchSellToken(token, wallets, "", sellPercent);
+    } else {
+      throw new Error("Not amm");
+    }
+    return true;
   }
 
   async sellTokenArr(tid, types, percent = 100) {
@@ -1455,6 +1662,58 @@ class ExecuteSwap extends Service {
     return newWallets;
   }
 
+  async getWalletWithSellConfig(line, walletAddress, sellRatio = 1) {
+    const normalizedSellRatio = this.normalizeSellRatio(sellRatio);
+    const lineData = await this.ctx.model.ExecuteLine.findOne({
+      lineId: line,
+    }).lean();
+    if (!lineData) {
+      throw new Error(`Line configuration not found: ${line}`);
+    }
+
+    const lineSlippage = this.normalizeLineSlippage(lineData.slippage);
+    const firstWallet = lineData.firstWallet;
+    const executeData = await this.getExecuteData(line);
+    if (!executeData) {
+      throw new Error("wallets data error");
+    }
+
+    const walletConfigs = await this.getWalletConfig(line);
+    const walletIndex = walletConfigs.findIndex(
+      (wallet) => wallet?.address === walletAddress,
+    );
+
+    if (walletIndex === -1) {
+      if (
+        lineData.needFirstWallet &&
+        firstWallet?.address === walletAddress
+      ) {
+        return {
+          ...this.buildFirstWalletConfig(firstWallet, lineSlippage),
+          sellRatio: normalizedSellRatio,
+          stageEnable: true,
+        };
+      }
+      throw new Error(`Sell wallet configuration not found for line ${line}: ${walletAddress}`);
+    }
+
+    const walletConfig = walletConfigs[walletIndex];
+    const walletKeypair = this.decodeWalletKeypair(
+      walletConfig.privateKey,
+      walletAddress,
+      "sell wallet",
+    );
+    return this.normalizeWalletRouting({
+      address: walletAddress,
+      publicKey: walletKeypair.publicKey,
+      keypair: walletKeypair,
+      ...walletConfig,
+      ...(lineSlippage === undefined ? {} : { slippage: lineSlippage }),
+      sellRatio: normalizedSellRatio,
+      stageEnable: true,
+    });
+  }
+
   async getWalletsWithSellConfig(line, type = "all", percent = 100) {
     console.log(chalk.green("getWalletsWithSellConfig:", line, type));
     const wallets = await this.getWallets(line);
@@ -1514,8 +1773,29 @@ class ExecuteSwap extends Service {
       .map((wallet) => this.normalizeWalletRouting(wallet));
   }
 
+  decodeWalletKeypair(privateKey, address, label) {
+    if (typeof privateKey !== "string" || !privateKey.trim()) {
+      throw new Error(`${label} private key is missing or invalid`);
+    }
+
+    let keypair;
+    try {
+      keypair = Keypair.fromSecretKey(bs58.decode(privateKey));
+    } catch (error) {
+      throw new Error(`${label} private key is invalid`);
+    }
+    if (address && keypair.publicKey.toBase58() !== address) {
+      throw new Error(`${label} private key does not match its address`);
+    }
+    return keypair;
+  }
+
   buildFirstWalletConfig(firstWallet, lineSlippage) {
-    const keypair = Keypair.fromSecretKey(bs58.decode(firstWallet.privateKey));
+    const keypair = this.decodeWalletKeypair(
+      firstWallet?.privateKey,
+      firstWallet?.address,
+      "First wallet",
+    );
     const { privateKey, ...config } = firstWallet;
     return {
       address: firstWallet.address,

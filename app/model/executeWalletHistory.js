@@ -1,0 +1,30 @@
+module.exports = (app) => {
+  const mongoose = app.mongoose;
+  const Schema = mongoose.Schema;
+
+  const WalletHistorySchema = new Schema(
+    {
+      address: { type: String, required: true, index: true },
+      privateKey: { type: String },
+      sourceExecuteWalletId: { type: Schema.Types.ObjectId, required: true },
+      eid: {
+        type: Schema.Types.BigInt,
+        get: (value) => (value == null ? value : Number(value)),
+      },
+      line: { type: Number, required: true, index: true },
+      wid: { type: Number, required: true },
+      active: { type: Boolean, default: false },
+      createTime: { type: Date, default: Date.now },
+      recycledAt: { type: Date },
+      reusedByEid: { type: Schema.Types.BigInt },
+      reusedByWid: { type: Number },
+      walletAddressId: { type: Schema.Types.ObjectId },
+    },
+    { toJSON: { getters: true }, toObject: { getters: true } },
+  );
+
+  WalletHistorySchema.index({ line: 1, active: 1, reusedByEid: 1, eid: -1, recycledAt: -1 });
+  WalletHistorySchema.index({ sourceExecuteWalletId: 1 });
+
+  return mongoose.model("ExecuteWalletHistory", WalletHistorySchema);
+};
