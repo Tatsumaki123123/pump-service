@@ -9,72 +9,125 @@ const { Keypair } = require("@solana/web3.js");
 const ExecuteSwap = require("../../../app/service/executeSwap");
 
 describe("executeSwap single-wallet sell", () => {
-  it("builds only the requested active wallet without decoding an unrelated first wallet", async () => {
+  it("dispatches a single-wallet sell using positional settings and only the target key", async () => {
     const walletKeypair = Keypair.generate();
-    const walletAddress = walletKeypair.publicKey.toBase58();
+    const address = walletKeypair.publicKey.toBase58();
+    const unrelatedAddress = Keypair.generate().publicKey.toBase58();
     const service = Object.create(ExecuteSwap.prototype);
+    const calls = [];
+    const keyLookups = [];
     service.ctx = createLineContext(
       {
-        lineId: 1,
+        slippage: 0.12,
         needFirstWallet: true,
         firstWallet: { address: Keypair.generate().publicKey.toBase58() },
         walletConfig: [
-          {
-            address: walletAddress,
-            privateKey: bs58.encode(walletKeypair.secretKey),
-          },
+          { price: 10, isJup: false },
+          { price: 20, slippage: 0.05, firstBuy: { isJup: true } },
         ],
       },
       [
-        {
-          address: walletAddress,
-          privateKey: bs58.encode(walletKeypair.secretKey),
-        },
+        { address, wid: 5, eid: 7, isActive: true, privateKey: bs58.encode(walletKeypair.secretKey) },
+        { address: unrelatedAddress, wid: 2, eid: 7, isActive: true },
       ],
+      keyLookups,
     );
+    service.ctx.service = {
+      pumpfun: { batchSellToken: async (...args) => calls.push(args) },
+    };
+    service.ctx.model.ExecuteToken = {
+      findOne: async () => ({ token: "token-mint", line: 1, amm: "pump" }),
+    };
 
-    const wallet = await service.getWalletWithSellConfig(1, walletAddress, 0.25);
-
-    assert.equal(wallet.address, walletAddress);
-    assert.equal(wallet.keypair.publicKey.toBase58(), walletAddress);
-    assert.equal(wallet.sellRatio, 0.25);
+    assert.equal(await service.sellTokenByWallet("tid", address), true);
+    assert.deepEqual(keyLookups, [address]);
+    assert.equal(calls.length, 1);
+    const [mint, wallets, , percent] = calls[0];
+    assert.equal(mint, "token-mint");
+    assert.equal(wallets.length, 1);
+    const [wallet] = wallets;
+    assert.equal(wallet.address, address);
+    assert.equal(wallet.keypair.publicKey.toBase58(), address);
+    assert.equal(wallet.price, 20);
+    assert.equal(wallet.slippage, 0.12);
+    assert.equal(wallet.isJup, true);
+    assert.equal(wallet.sellRatio, 1);
+    assert.equal(percent, 100);
+    assert.equal(Object.hasOwn(wallet, "privateKey"), false);
   });
 
-  it("fails clearly when the selected wallet has no private key", async () => {
-    const walletAddress = Keypair.generate().publicKey.toBase58();
+  it("uses default settings when the target has no positional settings", async () => {
+    const keypair = Keypair.generate();
+    const address = keypair.publicKey.toBase58();
     const service = Object.create(ExecuteSwap.prototype);
-    service.ctx = createLineContext(
-      {
-        lineId: 1,
-        needFirstWallet: false,
-        walletConfig: [{ address: walletAddress }],
-      },
-      [{ address: walletAddress }],
-    );
+    service.ctx = createLineContext({}, [
+      { address, wid: 1, eid: 7, isActive: true, privateKey: bs58.encode(keypair.secretKey) },
+    ]);
+
+    const wallet = await service.getWalletWithSellConfig(1, address, 0.25);
+    assert.equal(wallet.address, address);
+    assert.equal(wallet.sellRatio, 0.25);
+    assert.equal(wallet.slippage, undefined);
+  });
+
+  it("rejects an inactive or out-of-batch wallet without looking up its key", async () => {
+    const inactiveAddress = Keypair.generate().publicKey.toBase58();
+    const oldAddress = Keypair.generate().publicKey.toBase58();
+    const service = Object.create(ExecuteSwap.prototype);
+    const keyLookups = [];
+    service.ctx = createLineContext({}, [
+      { address: inactiveAddress, wid: 1, eid: 7, isActive: false },
+      { address: oldAddress, wid: 1, eid: 6, isActive: true },
+    ], keyLookups);
+
+    for (const address of [inactiveAddress, oldAddress]) {
+      await assert.rejects(
+        () => service.getWalletWithSellConfig(1, address),
+        /Active sell wallet not found for line 1/,
+      );
+    }
+    assert.deepEqual(keyLookups, []);
+  });
+
+  it("fails clearly for missing or mismatched keys on the selected wallet", async () => {
+    const address = Keypair.generate().publicKey.toBase58();
+    const service = Object.create(ExecuteSwap.prototype);
+    const record = { address, wid: 1, eid: 7, isActive: true };
+    service.ctx = createLineContext({}, [record]);
 
     await assert.rejects(
-      () => service.getWalletWithSellConfig(1, walletAddress),
+      () => service.getWalletWithSellConfig(1, address),
       /sell wallet private key is missing or invalid/,
     );
+    record.privateKey = bs58.encode(Keypair.generate().secretKey);
+    await assert.rejects(
+      () => service.getWalletWithSellConfig(1, address),
+      /sell wallet private key does not match its address/,
+    );
   });
 
-  it("rejects a first wallet without a private key with a clear error", async () => {
-    const firstWalletAddress = Keypair.generate().publicKey.toBase58();
+  it("uses the first wallet only if it is enabled and is the target", async () => {
+    const keypair = Keypair.generate();
+    const address = keypair.publicKey.toBase58();
+    const line = { needFirstWallet: false, firstWallet: { address } };
     const service = Object.create(ExecuteSwap.prototype);
-    service.ctx = createLineContext(
-      {
-        lineId: 1,
-        needFirstWallet: true,
-        firstWallet: { address: firstWalletAddress },
-        walletConfig: [],
-      },
-      [],
-    );
+    const keyLookups = [];
+    service.ctx = createLineContext(line, [], keyLookups);
 
     await assert.rejects(
-      () => service.getWalletWithSellConfig(1, firstWalletAddress),
+      () => service.getWalletWithSellConfig(1, address),
+      /Active sell wallet not found/,
+    );
+    line.needFirstWallet = true;
+    await assert.rejects(
+      () => service.getWalletWithSellConfig(1, address),
       /First wallet private key is missing or invalid/,
     );
+    line.firstWallet.privateKey = bs58.encode(keypair.secretKey);
+    const wallet = await service.getWalletWithSellConfig(1, address);
+    assert.equal(wallet.isFirstWallet, true);
+    assert.equal(wallet.keypair.publicKey.toBase58(), address);
+    assert.deepEqual(keyLookups, []);
   });
 
   it("sells the selected Pump.fun wallet at the requested percentage", async () => {
@@ -133,23 +186,60 @@ describe("executeSwap single-wallet sell", () => {
   });
 });
 
-function createLineContext(lineData, walletConfigs) {
+function createLineContext(lineData, walletRecords, keyLookups = []) {
+  const activeFilter = { eid: 7, isActive: true };
+  const findActive = () => walletRecords.filter(
+    (wallet) => wallet.eid === activeFilter.eid && wallet.isActive === true,
+  );
+  const primaryRead = (getResult) => ({
+    read: (preference) => {
+      assert.equal(preference, "primary");
+      return { lean: async () => getResult() };
+    },
+  });
+
   return {
     model: {
       ExecuteData: {
-        findOne: () => ({
-          read: () => ({ lean: async () => ({ eid: 1 }) }),
-        }),
+        findOne: (filter) => {
+          assert.deepEqual(filter, { line: 1, active: true });
+          return primaryRead(() => ({ eid: activeFilter.eid }));
+        },
       },
       ExecuteLine: {
-        findOne: () => {
-          const result = {
-            ...lineData,
-            walletConfig: lineData.walletConfig || walletConfigs,
-          };
+        findOne: (filter) => {
+          assert.deepEqual(filter, { lineId: 1 });
+          return { lean: async () => lineData };
+        },
+      },
+      ExecuteWallet: {
+        find: (filter) => {
+          assert.deepEqual(filter, activeFilter);
           return {
-            lean: async () => result,
-            then: (resolve, reject) => Promise.resolve(result).then(resolve, reject),
+            select: (fields) => {
+              assert.equal(fields, "address");
+              return {
+                sort: (order) => {
+                  assert.deepEqual(order, { wid: 1, _id: 1 });
+                  return primaryRead(() => findActive()
+                    .sort((left, right) => left.wid - right.wid)
+                    .map(({ address }) => ({ address })));
+                },
+              };
+            },
+          };
+        },
+        findOne: (filter) => {
+          assert.deepEqual(filter, { ...activeFilter, address: filter.address });
+          keyLookups.push(filter.address);
+          return {
+            select: (fields) => {
+              assert.equal(fields, "privateKey");
+              return primaryRead(() => {
+                const wallet = findActive().find(({ address }) => address === filter.address);
+                return wallet ? { privateKey: wallet.privateKey } : null;
+              });
+            },
           };
         },
       },

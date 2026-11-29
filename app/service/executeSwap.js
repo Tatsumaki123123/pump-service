@@ -1678,36 +1678,48 @@ class ExecuteSwap extends Service {
       throw new Error("wallets data error");
     }
 
-    const walletConfigs = await this.getWalletConfig(line);
-    const walletIndex = walletConfigs.findIndex(
-      (wallet) => wallet?.address === walletAddress,
+    const { ExecuteWallet } = this.ctx.model;
+    const walletFilter = { eid: executeData.eid, isActive: true };
+    // Line settings are positional. Use the same active-wallet order as getWallets.
+    const orderedWallets = await ExecuteWallet.find(walletFilter)
+      .select("address")
+      .sort({ wid: 1, _id: 1 })
+      .read("primary")
+      .lean();
+    const walletIndex = orderedWallets.findIndex(
+      (wallet) => wallet.address === walletAddress,
     );
 
     if (walletIndex === -1) {
-      if (
-        lineData.needFirstWallet &&
-        firstWallet?.address === walletAddress
-      ) {
+      if (lineData.needFirstWallet && firstWallet?.address === walletAddress) {
         return {
           ...this.buildFirstWalletConfig(firstWallet, lineSlippage),
           sellRatio: normalizedSellRatio,
           stageEnable: true,
         };
       }
-      throw new Error(`Sell wallet configuration not found for line ${line}: ${walletAddress}`);
+      throw new Error(`Active sell wallet not found for line ${line}: ${walletAddress}`);
     }
 
-    const walletConfig = walletConfigs[walletIndex];
-    const walletKeypair = this.decodeWalletKeypair(
-      walletConfig.privateKey,
+    const wallet = await ExecuteWallet.findOne({
+      ...walletFilter,
+      address: walletAddress,
+    }).select("privateKey").read("primary").lean();
+    if (!wallet) {
+      throw new Error(`Active sell wallet not found for line ${line}: ${walletAddress}`);
+    }
+
+    const keypair = this.decodeWalletKeypair(
+      wallet.privateKey,
       walletAddress,
       "sell wallet",
     );
+    const { privateKey, ...config } = lineData.walletConfig?.[walletIndex] || {};
     return this.normalizeWalletRouting({
+      ...config,
       address: walletAddress,
-      publicKey: walletKeypair.publicKey,
-      keypair: walletKeypair,
-      ...walletConfig,
+      publicKey: keypair.publicKey,
+      keypair,
       ...(lineSlippage === undefined ? {} : { slippage: lineSlippage }),
       sellRatio: normalizedSellRatio,
       stageEnable: true,
@@ -1798,15 +1810,15 @@ class ExecuteSwap extends Service {
     );
     const { privateKey, ...config } = firstWallet;
     return {
-      address: firstWallet.address,
-      publicKey: new PublicKey(firstWallet.address),
       buyAmount: firstWallet.buyAmount,
       buyAmountArr: [firstWallet.buyAmount],
-      keypair,
       limit: 2000000,
       price: 0,
       fee: 0.00002,
       ...config,
+      address: firstWallet.address,
+      publicKey: new PublicKey(firstWallet.address),
+      keypair,
       ...(lineSlippage === undefined ? {} : { slippage: lineSlippage }),
       isDflow: config.isDflow ?? config.isDlfow ?? false,
       isFirstWallet: true,
