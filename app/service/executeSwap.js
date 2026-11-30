@@ -410,6 +410,9 @@ class ExecuteSwap extends Service {
     });
     const boss = Keypair.fromSecretKey(bs58.decode(executeData.privateKey));
     if (executeData.walletsExist) {
+      ctx.logger?.info("[wallet-generate] " + JSON.stringify({
+        line, eid: String(executeData.eid), walletSource, action: "refill",
+      }));
       return this.refillExecuteWallets(executeData, boss, amounts, assertLock);
     }
     if (await ctx.model.ExecuteWallet.exists({ eid: executeData.eid }).read("primary")) {
@@ -466,7 +469,17 @@ class ExecuteSwap extends Service {
     const walletData = await ExecuteWallet.find({
       eid: executeData.eid,
       isActive: true,
-    }).select("address recycledAt walletAddressId").sort({ wid: 1, _id: 1 }).read("primary").lean();
+    }).select("address").sort({ wid: 1, _id: 1 }).read("primary").lean();
+    const conflict = (reason, message) => {
+      this.ctx.logger?.warn("[wallet-refill] " + JSON.stringify({
+        line: executeData.line, eid: String(executeData.eid),
+        active: walletData.length, eligible: 0, reason,
+      }));
+      return Object.assign(new Error(`Line ${executeData.line}, batch ${executeData.eid}: ${message}`), { status: 409 });
+    };
+    if (walletData.length === 0) {
+      throw conflict("no_active_wallets", "no active wallets to refill; check the batch's allocation or recovery status");
+    }
     const wallets = [];
     const transferAmounts = [];
     for (const [index, wallet] of walletData.entries()) {
@@ -480,7 +493,9 @@ class ExecuteSwap extends Service {
       wallets.push(publicKey);
       transferAmounts.push(amounts[index]);
     }
-    if (wallets.length === 0) throw new Error("no wallet to transfer");
+    if (wallets.length === 0) {
+      throw conflict("no_empty_wallets", `none of ${walletData.length} active wallets passed the SOL/token balance check; no refill sent`);
+    }
 
     await assertLock();
     if (wallets.length > 0) {

@@ -199,14 +199,14 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 **批次已有钱包：**
 
 - 读取当前 `eid` 下 `isActive=true` 的钱包。
-- 只挑选链上余额为 0 的钱包，并按数组下标取对应 `walletConfig[index].transferAmount` 进行补款。
-- 没有可补款的钱包时抛出 `no wallet to transfer`。
+- 仅给 SOL 不超过 5,000 lamports、SPL Token 和 Token-2022 余额均为零的钱包补款，按活动钱包排序的下标取 `walletConfig[index].transferAmount`。
+- `walletSource` 不改变已有批次的补款行为。没有活动钱包或所有活动钱包都未通过余额检查时返回 `409`，分别记录 `[wallet-refill]` 的 `no_active_wallets` / `no_empty_wallets`，不发转账、不改分配；`[wallet-generate]` 记录实际批次和补款分支。
 
 转账完成后，更新当前 `ExecuteData.walletsExist=true`。后续 `getWallets(line)` 默认只返回当前 `eid` 且 `isActive=true` 的钱包，结束回收时使用该查询；`getWallets(line, true)` 可查询当前批次的全部钱包。
 
 回收并确认余额符合要求后，将 `isActive=false`、`recycledAt`、`walletAddressId` 和能取得的最新已核验买卖证据写到主表，不新增历史行。RPC 超时、结果缺失或最新买卖尚未最终确认时，仍记录回收，但不沿用可能已过期的证据，钱包暂不可复用。
 
-- `node scripts/backfill-execute-wallets.js --config prod --diagnose-reuse --line 10001`：按默认 5 天规则只读统计；`--line` 选报，用于排除目标活动批次及其 boss，不限制来源线路。`wallet.walletMatched` 是主表预筛结果，`wallet.metadataEligible` 是再通过来源批次、回收标记及地址池归属后的数量；不读取私钥、不查链、不拨款，不能当作接口实际 `found`。
+- `node scripts/backfill-execute-wallets.js --config prod --diagnose-reuse --line 10001`：按默认 5 天规则只读统计；`--line` 选报，用于排除目标活动批次及其 boss，不限制来源线路。`targetAction` 区分首次分配 (`allocate`)、已有批次补款 (`refill`) 和已存在钱包但须先对账 (`reconcile`)；`targetWallets` 统计目标批次已分配、活动和复用钱包数。`wallet.walletMatched` 是主表预筛结果，`wallet.metadataEligible` 是再通过来源批次、回收标记及地址池归属后的数量；不读取私钥、不查链、不拨款，不能当作接口实际 `found`。
 - `node scripts/backfill-execute-wallets.js --config prod --history-only`：只读审计旧历史集合，不是复用前置步骤。按主记录 `_id` 倒序、只查最近 10 天，也可加 `--limit`。`noWindowSignatures`、`onlyFailedSignatures` 和 `noRecognizedSwap` 分别表示交易窗口内未返回签名、只有失败签名、存在成功链上交易却没有识别到该钱包的买卖。此模式不能与 `--apply` 同用。
 - `node scripts/backfill-execute-wallets.js --config prod --limit 100`：按主记录 `_id` 抽样试跑，仅补缺失的创建和交易字段及已关联旧历史的缺失字段；不加 `--apply` 不写库，也不补建历史。旧地址池另用 `--audit-legacy-pool` 查数据库关联。
 

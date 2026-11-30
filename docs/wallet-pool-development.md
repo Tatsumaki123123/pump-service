@@ -111,7 +111,7 @@
 
 `walletSource: "addressPool"` 从地址维护表中选择 `unused` 地址，数量必须等于 `walletConfig.length`，按 `walletConfig` 下标建立关联，并按每项 `transferAmount` 向地址转 SOL；全部分配成功后状态改为 `in_use`。另外两种来源为 `new`（默认）和 `lineHistory`（不限来源线路的历史复用）。
 
-如果当前批次已经生成钱包（`walletsExist=true`），则沿用原来的补款规则：读取当前批次活动钱包，跳过余额大于 0 的钱包，只给余额为 0 的钱包转入对应 `transferAmount`。全部钱包都有余额时返回 `no wallet to transfer`。补款确认成功后，仅将本次补款且关联当前 `eid` 的维护地址恢复为 `in_use`，更新 `useTime` 并清除 `endTime`；本次跳过的钱包状态不变。不新建地址或重新分配地址。
+如果当前批次已经生成钱包（`walletsExist=true`），则只考虑补款：读取当前批次活动钱包，仅给 SOL 不超过 5,000 lamports 且 SPL Token 和 Token-2022 余额均为零的钱包转入对应 `transferAmount`。没有活动钱包或全部未通过余额检查时分别记录原因并返回 `409`。补款确认成功后，仅将本次补款且关联当前 `eid` 的维护地址恢复为 `in_use`，更新 `useTime` 并清除 `endTime`；本次跳过的钱包状态不变。不新建地址或重新分配地址。
 
 接口不接受客户端传入私钥或自定义地址数组；`addressPool` 不会为新批次选取 `ended` 地址。
 

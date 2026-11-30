@@ -320,6 +320,21 @@ async function diagnoseReuse({ wallets, pool, batches, line, asOf = new Date() }
     ...options, projection: { eid: 1, bossAddress: 1, walletsExist: 1 },
   });
   if (line != null && !isPositiveId(target?.eid)) throw new Error(`No active batch found for target line ${line}`);
+  let targetStatus;
+  if (target) {
+    const filter = { eid: target.eid };
+    const [assigned, active, reused] = await Promise.all([
+      wallets.countDocuments(filter, options),
+      wallets.countDocuments({ ...filter, isActive: true }, options),
+      wallets.countDocuments({ ...filter, reusedFromEid: { $gt: 0 } }, options),
+    ]);
+    const walletsExist = Boolean(target.walletsExist);
+    targetStatus = {
+      targetLine: line, targetEid: String(target.eid), targetWalletsExist: walletsExist,
+      targetAction: walletsExist ? "refill" : assigned > 0 ? "reconcile" : "allocate",
+      targetWallets: { assigned, active, reused },
+    };
+  }
   const criteria = getWalletReuseCriteria(asOf, target?.eid);
   const { filter, cutoff } = criteria;
   const inactive = { isActive: false, eid: filter.eid };
@@ -359,7 +374,7 @@ async function diagnoseReuse({ wallets, pool, batches, line, asOf = new Date() }
   }
   return {
     asOf: asOf.toISOString(), cutoff: cutoff.toISOString(),
-    ...(target && { targetLine: line, targetEid: String(target.eid), targetWalletsExist: target.walletsExist === true }),
+    ...targetStatus,
     wallet: stats,
     pool: { ended: await pool.countDocuments({ status: "ended" }, options) },
   };

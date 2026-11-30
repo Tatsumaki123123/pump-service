@@ -280,6 +280,44 @@ describe("executeSwap wallet source selection", () => {
   });
 });
 
+describe("executeSwap wallet refill", () => {
+  for (const [active, reason, message] of [
+    [0, "no_active_wallets", /no active wallets to refill/],
+    [2, "no_empty_wallets", /none of 2 active wallets passed the SOL\/token balance check/],
+  ]) {
+    it(`reports ${reason} without sending or modifying the assigned wallets`, async () => {
+      const wallets = Array.from({ length: active }, () => ({ address: Keypair.generate().publicKey.toBase58() }));
+      const alerts = [];
+      const query = {
+        select(fields) { assert.equal(fields, "address"); return this; },
+        sort(order) { assert.deepEqual(order, { wid: 1, _id: 1 }); return this; },
+        read(preference) { assert.equal(preference, "primary"); return this; },
+        lean: async () => wallets,
+      };
+      const service = Object.create(ExecuteSwap.prototype);
+      service.ctx = {
+        logger: { warn: (message) => alerts.push(message) },
+        model: {
+          ExecuteWallet: { find(filter) { assert.deepEqual(filter, { eid: 20n, isActive: true }); return query; } },
+          ExecuteWalletAddress: { updateMany: () => assert.fail("pool must not be updated") },
+        },
+      };
+      const checked = [];
+      service.isExecuteWalletEmpty = async (key) => { checked.push(key.toBase58()); return false; };
+      await assert.rejects(() => service.refillExecuteWallets(
+        { eid: 20n, line: 10001 }, Keypair.generate(), [0.5, 0.5],
+        async () => assert.fail("must exit before preparing a transfer"),
+      ), { status: 409, message });
+      assert.deepEqual(checked, wallets.map(({ address }) => address));
+      assert.equal(alerts.length, 1);
+      assert.deepEqual(JSON.parse(alerts[0].replace("[wallet-refill] ", "")), {
+        line: 10001, eid: "20", active, eligible: 0, reason,
+      });
+      for (const { address } of wallets) assert.equal(alerts[0].includes(address), false);
+    });
+  }
+});
+
 describe("executeSwap main wallet reuse", () => {
   it("moves an address recycled today across lines based on the last successful swap, without reading history", async () => {
     const wallet = walletRow(1);

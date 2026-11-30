@@ -75,7 +75,11 @@ describe("execute wallet reuse diagnostics", () => {
     const traded = { ...inactive, hasTransaction: true };
     const withTradeEvidence = { ...traded, lastTradeAt: { $type: "date" }, lastTradeSignature: { $type: "string", $gt: "" } };
     const oldEnough = { ...withTradeEvidence, lastTradeAt: { $type: "date", $lte: at(5) } };
-    const counts = [[inactive, 42], [traded, 26], [withTradeEvidence, 15], [oldEnough, 11]];
+    const targetFilter = { eid: targetEid };
+    const counts = [
+      [targetFilter, 5], [{ ...targetFilter, isActive: true }, 3], [{ ...targetFilter, reusedFromEid: { $gt: 0 } }, 5],
+      [inactive, 42], [traded, 26], [withTradeEvidence, 15], [oldEnough, 11],
+    ];
     const readOnly = (options) => {
       assert.equal(options.readPreference, "primary");
       assert.equal(options.maxTimeMS, 5000);
@@ -119,6 +123,7 @@ describe("execute wallet reuse diagnostics", () => {
     const summary = await diagnoseReuse({ wallets, batches, pool, line: 10001, asOf: now });
     assert.deepEqual(summary, {
       asOf: now.toISOString(), cutoff: at(5).toISOString(), targetLine: 10001, targetEid: "20", targetWalletsExist: false,
+      targetAction: "reconcile", targetWallets: { assigned: 5, active: 3, reused: 5 },
       wallet: { inactive: 42, traded: 26, withTradeEvidence: 15, lastTradeOldEnough: 11, walletMatched: 7,
         invalidTradeEvidence: 1, bossAddress: 1, sourceBatchMismatch: 1, legacyBatchNotRetired: 1, poolMismatch: 1,
         withRecycleDate: 1, legacyWithoutRecycleDate: 1, metadataEligible: 2 },
@@ -127,6 +132,20 @@ describe("execute wallet reuse diagnostics", () => {
     assert.deepEqual(calls.map((filter) => filter.line ?? String(filter.eid)), [10001, "7", "8", "9"]);
     assert.equal(counts.length, 0);
     assert.equal(closed, true);
+  });
+
+  it("distinguishes an unassigned batch from an already generated batch with no active wallets", async () => {
+    for (const [walletsExist, action, assigned] of [[false, "allocate", 0], [true, "refill", 5]]) {
+      const wallets = {
+        countDocuments: async (filter) => Object.keys(filter).length === 1 && filter.eid === 20 ? assigned : 0,
+        find: () => ({ async *[Symbol.asyncIterator]() {}, async close() {} }),
+      };
+      const batches = { findOne: async () => ({ eid: 20, walletsExist }) };
+      const pool = { countDocuments: async () => 0 };
+      const result = await diagnoseReuse({ wallets, batches, pool, line: 10001, asOf: now });
+      assert.equal(result.targetAction, action);
+      assert.deepEqual(result.targetWallets, { assigned, active: 0, reused: 0 });
+    }
   });
 
   it("rejects writes in diagnose mode before a database connection is opened", () => {
