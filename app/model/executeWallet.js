@@ -13,6 +13,10 @@ module.exports = (app) => {
         get: (value) => (value == null ? value : Number(value)),
       },
       isActive: { type: Boolean, default: true },
+      hasTransaction: { type: Boolean, default: false },
+      lastTradeAt: { type: Date },
+      lastTradeSignature: { type: String },
+      reuseCount: { type: Number, default: 0 },
       createTime: { type: Date, default: Date.now },
       reusedFromEid: {
         type: Schema.Types.BigInt,

@@ -38,8 +38,11 @@ describe("executeSwap single-wallet sell", () => {
     service.ctx.model.ExecuteToken = {
       findOne: async () => ({ token: "token-mint", line: 1, amm: "pump" }),
     };
+    const markedAddresses = [];
+    service.markWalletsAsTransacted = async (addresses) => markedAddresses.push(addresses);
 
     assert.equal(await service.sellTokenByWallet("tid", address), true);
+    assert.deepEqual(markedAddresses, [[address]]);
     assert.deepEqual(keyLookups, [address]);
     assert.equal(calls.length, 1);
     const [mint, wallets, , percent] = calls[0];
@@ -134,6 +137,7 @@ describe("executeSwap single-wallet sell", () => {
     const walletAddress = Keypair.generate().publicKey.toBase58();
     const wallet = { address: walletAddress, sellRatio: 0.25 };
     const calls = [];
+    const markedAddresses = [];
     const service = Object.create(ExecuteSwap.prototype);
     service.ctx = {
       model: {
@@ -147,6 +151,7 @@ describe("executeSwap single-wallet sell", () => {
         },
       },
     };
+    service.markWalletsAsTransacted = async (addresses) => markedAddresses.push(addresses);
     service.getWalletWithSellConfig = async (line, address, sellRatio) => {
       assert.equal(line, 1);
       assert.equal(address, walletAddress);
@@ -165,6 +170,7 @@ describe("executeSwap single-wallet sell", () => {
     assert.deepEqual(calls[0][1], [wallet]);
     assert.equal(calls[0][2], "");
     assert.equal(calls[0][3], 25);
+    assert.deepEqual(markedAddresses, [[walletAddress]]);
   });
 
   it("rejects an invalid sell percentage before loading the token", async () => {

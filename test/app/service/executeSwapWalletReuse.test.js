@@ -12,8 +12,8 @@ describe("executeSwap same-line wallet reuse", () => {
   it("reassigns a recycled address in place and preserves its old batch history", async () => {
     const keypair = Keypair.generate();
     const boss = Keypair.generate();
-    const recycledAt = new Date("2026-11-28T12:00:00.000Z");
-    const createTime = new Date("2026-11-20T12:00:00.000Z");
+    const recycledAt = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const createTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
     const history = {
       _id: "history-id",
       sourceExecuteWalletId: "canonical-wallet-id",
@@ -23,11 +23,14 @@ describe("executeSwap same-line wallet reuse", () => {
       line: 1,
       wid: 3,
       active: false,
+      hasTransaction: true,
+      reuseCount: 0,
       createTime,
       recycledAt,
     };
     const updates = [];
     let funded;
+    let historyQuery;
     const service = Object.create(ExecuteSwap.prototype);
     service.ctx = {
       model: {
@@ -38,11 +41,14 @@ describe("executeSwap same-line wallet reuse", () => {
           },
         },
         ExecuteWalletHistory: {
-          find: () => ({
-            sort: () => ({
-              read: () => ({ lean: async () => [history] }),
-            }),
-          }),
+          find: (filter) => {
+            historyQuery = filter;
+            return {
+              sort: () => ({
+                read: () => ({ lean: async () => [history] }),
+              }),
+            };
+          },
           updateOne: async (filter, update) => {
             updates.push({ filter, update });
             return { matchedCount: 1 };
@@ -70,6 +76,14 @@ describe("executeSwap same-line wallet reuse", () => {
       async () => {},
     );
 
+    assert.equal(historyQuery.recycledAt.$type, "date");
+    assert.equal(historyQuery.hasTransaction, true);
+    assert.deepEqual(historyQuery.$or, [
+      { reuseCount: { $lt: 1 } },
+      { reuseCount: { $exists: false } },
+    ]);
+    assert.equal(historyQuery.recycledAt.$lte instanceof Date, true);
+    assert.equal(historyQuery.recycledAt.$lte <= new Date(Date.now() - 5 * 24 * 60 * 60 * 1000), true);
     assert.equal(result, true);
     assert.equal(funded[0].eid, 20);
     assert.deepEqual(funded[2], [{ address: history.address, wid: 1 }]);
@@ -82,6 +96,7 @@ describe("executeSwap same-line wallet reuse", () => {
     assert.equal(canonicalUpdate.update.$set.createTime > createTime, true);
     assert.equal(canonicalUpdate.update.$set.reusedFromEid, history.eid);
     assert.equal(canonicalUpdate.update.$set.reusedFromWid, history.wid);
+    assert.equal(canonicalUpdate.update.$set.reuseCount, 1);
     assert.equal(
       updates.some(({ filter, update }) => filter._id === history._id && update.$set?.reusedByEid === 20),
       true,
@@ -149,12 +164,256 @@ describe("executeSwap same-line wallet reuse", () => {
     assert.deepEqual(walletUpdates[1].update.$unset, {
       reusedFromEid: 1,
       reusedFromWid: 1,
+      lastTradeAt: 1,
+      lastTradeSignature: 1,
     });
     assert.equal(historyUpdates.length, 2);
     assert.deepEqual(historyUpdates[1].update.$unset, {
       reusedByEid: 1,
       reusedByWid: 1,
     });
+  });
+
+  it("accepts an explicit ISO time cutoff", async () => {
+    let historyQuery;
+    const service = Object.create(ExecuteSwap.prototype);
+    const cutoff = new Date("2026-11-01T00:00:00.000Z");
+    service.ctx = {
+      model: {
+        ExecuteWalletHistory: {
+          find: (filter) => {
+            historyQuery = filter;
+            return {
+              sort: () => ({
+                read: () => ({ lean: async () => [] }),
+              }),
+            };
+          },
+        },
+      },
+    };
+
+    await assert.rejects(
+      () => service.generateWalletsFromLineHistory(
+        { line: 1, eid: 20 },
+        Keypair.generate(),
+        [0.5],
+        async () => {},
+        { reuseBeforeTime: cutoff },
+      ),
+      /Not enough recycled wallets/,
+    );
+    assert.equal(historyQuery.recycledAt.$lt, cutoff);
+  });
+
+  it("accepts a custom recycling-age cutoff", async () => {
+    const keypair = Keypair.generate();
+    const history = {
+      _id: "old-history",
+      sourceExecuteWalletId: "old-wallet",
+      address: keypair.publicKey.toBase58(),
+      privateKey: bs58.encode(keypair.secretKey),
+      eid: 8,
+      line: 1,
+      wid: 1,
+      active: false,
+      createTime: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+    };
+    let historyQuery;
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      model: {
+        ExecuteWalletHistory: {
+          find: (filter) => {
+            historyQuery = filter;
+            return {
+              sort: () => ({
+                read: () => ({ lean: async () => [] }),
+              }),
+            };
+          },
+        },
+      },
+    };
+
+    await assert.rejects(
+      () => service.generateWalletsFromLineHistory(
+        { line: 1, eid: 20 },
+        Keypair.generate(),
+        [0.5],
+        async () => {},
+        { reuseBeforeDays: 2 },
+      ),
+      /Not enough recycled wallets/,
+    );
+    assert.equal(historyQuery.recycledAt.$type, "date");
+    assert.equal(historyQuery.recycledAt.$lte <= new Date(Date.now() - 2 * 24 * 60 * 60 * 1000), true);
+  });
+
+  it("supports an exclusive EID cutoff for selecting older batches", async () => {
+    let historyQuery;
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      model: {
+        ExecuteWalletHistory: {
+          find: (filter) => {
+            historyQuery = filter;
+            return {
+              sort: () => ({
+                read: () => ({ lean: async () => [] }),
+              }),
+            };
+          },
+        },
+      },
+    };
+
+    await assert.rejects(
+      () => service.generateWalletsFromLineHistory(
+        { line: 1, eid: 20 },
+        Keypair.generate(),
+        [0.5],
+        async () => {},
+        { reuseBeforeEid: 17 },
+      ),
+      /Not enough recycled wallets/,
+    );
+    assert.deepEqual(historyQuery.eid, { $lt: 17 });
+    assert.equal(historyQuery.recycledAt.$lte, undefined);
+  });
+
+  it("conditionally rejects a wallet already reused once", async () => {
+    const keypair = Keypair.generate();
+    const history = {
+      _id: "already-reused-history",
+      sourceExecuteWalletId: "canonical-wallet-id",
+      address: keypair.publicKey.toBase58(),
+      privateKey: bs58.encode(keypair.secretKey),
+      eid: 10,
+      line: 1,
+      wid: 1,
+      active: false,
+      hasTransaction: true,
+      reuseCount: 1,
+      createTime: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+    };
+    let claimFilter;
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      model: {
+        ExecuteWallet: { updateOne: async () => { throw new Error("canonical row must not change"); } },
+        ExecuteWalletHistory: {
+          find: () => ({
+            sort: () => ({ read: () => ({ lean: async () => [history] }) }),
+          }),
+          updateOne: async (filter) => {
+            claimFilter = filter;
+            return { matchedCount: 0 };
+          },
+        },
+        ExecuteWalletAddress: {},
+      },
+    };
+    service.isExecuteWalletEmpty = async () => true;
+
+    await assert.rejects(
+      () => service.generateWalletsFromLineHistory(
+        { line: 1, eid: 20 },
+        Keypair.generate(),
+        [0.5],
+        async () => {},
+      ),
+      /Historical wallet claim changed/,
+    );
+    assert.deepEqual(claimFilter.$or, [
+      { reuseCount: { $lt: 1 } },
+      { reuseCount: { $exists: false } },
+    ]);
+    assert.equal(claimFilter.hasTransaction, true);
+  });
+
+  it("marks wallet records and prior inactive histories as transacted", async () => {
+    const updates = [];
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      model: {
+        ExecuteWallet: {
+          updateMany: async (...args) => updates.push({ model: "wallet", args }),
+        },
+        ExecuteWalletHistory: {
+          updateMany: async (...args) => updates.push({ model: "history", args }),
+        },
+      },
+    };
+
+    await service.markWalletsAsTransacted(["wallet-a", "wallet-a", "wallet-b"]);
+
+    assert.equal(updates.length, 2);
+    assert.deepEqual(updates[0].args[0], { address: { $in: ["wallet-a", "wallet-b"] } });
+    assert.deepEqual(updates[0].args[1], { $set: { hasTransaction: true } });
+    assert.deepEqual(updates[1].args[0], {
+      address: { $in: ["wallet-a", "wallet-b"] },
+      active: false,
+    });
+    assert.deepEqual(updates[1].args[1], { $set: { hasTransaction: true } });
+  });
+
+  it("marks a single-wallet buy only after the AMM call succeeds", async () => {
+    const keypair = Keypair.generate();
+    const walletAddress = keypair.publicKey.toBase58();
+    const markedAddresses = [];
+    const calls = [];
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      model: {
+        ExecuteToken: {
+          findOne: async () => ({ token: "token-mint", line: 1, amm: "pump" }),
+        },
+        ExecuteLine: {
+          findOne: () => ({
+            select: () => ({ lean: async () => ({ batchPlatform: "jito" }) }),
+          }),
+        },
+      },
+      service: {
+        pumpfun: { batchBuyToken: async (...args) => calls.push(args) },
+      },
+    };
+    service.getWalletsWithConfig = async () => [{ address: walletAddress, publicKey: keypair.publicKey, keypair }];
+    service.markWalletsAsTransacted = async (addresses) => markedAddresses.push(addresses);
+
+    assert.equal(await service.buyTokenByWallet("tid", walletAddress), true);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(markedAddresses, [[walletAddress]]);
+  });
+
+  it("does not mark a single-wallet buy when the AMM call fails", async () => {
+    const keypair = Keypair.generate();
+    const walletAddress = keypair.publicKey.toBase58();
+    let marked = false;
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      model: {
+        ExecuteToken: {
+          findOne: async () => ({ token: "token-mint", line: 1, amm: "pump" }),
+        },
+        ExecuteLine: {
+          findOne: () => ({
+            select: () => ({ lean: async () => ({}) }),
+          }),
+        },
+      },
+      service: {
+        pumpfun: { batchBuyToken: async () => { throw new Error("send failed"); } },
+      },
+    };
+    service.getWalletsWithConfig = async () => [{ address: walletAddress, publicKey: keypair.publicKey, keypair }];
+    service.markWalletsAsTransacted = async () => { marked = true; };
+
+    await assert.rejects(() => service.buyTokenByWallet("tid", walletAddress), /send failed/);
+    assert.equal(marked, false);
   });
 
   it("rejects when the requested batch needs more recycled wallets than available", async () => {
@@ -178,7 +437,7 @@ describe("executeSwap same-line wallet reuse", () => {
         [0.5],
         async () => {},
       ),
-      /Not enough recycled wallets for line 1: need 1, found 0/,
+      /Not enough recycled wallets for line 1 .*need 1, found 0/,
     );
   });
 });

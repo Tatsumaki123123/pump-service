@@ -88,6 +88,7 @@ const BOSS_LOCK_TTL_MS = 2 * 60 * 1000;
 const BOSS_LOCK_RENEW_MS = 30 * 1000;
 const BOSS_LOCK_WAIT_MS = 30 * 1000;
 const EXECUTE_EID_SEQUENCE_ID = "execute-data-eid";
+const DEFAULT_WALLET_REUSE_BEFORE_DAYS = 5;
 
 class ExecuteSwap extends Service {
   constructor(props) {
@@ -355,16 +356,44 @@ class ExecuteSwap extends Service {
   }
 
   /** Step 2: generate, allocate, or reuse execution wallets. */
-  async generateWallets(line, isOld = false, reuseLineWallets = false) {
-    if (isOld === true && reuseLineWallets === true) {
-      throw new Error("isOld and reuseLineWallets cannot both be true");
-    }
+  async generateWallets(line, isOld = false, reuseLineWallets = false, reuseOptions = {}) {
+    this.validateWalletReuseOptions(isOld, reuseLineWallets, reuseOptions);
     return this.withBossFundsLock(line, (assertLock) =>
-      this.generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets),
+      this.generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets, reuseOptions),
     );
   }
 
-  async generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets = false) {
+  validateWalletReuseOptions(isOld, reuseLineWallets, reuseOptions = {}) {
+    if (isOld === true && reuseLineWallets === true) {
+      throw new Error("isOld and reuseLineWallets cannot both be true");
+    }
+    if (!reuseOptions || typeof reuseOptions !== "object" || Array.isArray(reuseOptions)) {
+      throw new Error("wallet reuse options must be an object");
+    }
+    const { reuseBeforeDays, reuseBeforeTime, reuseBeforeEid } = reuseOptions;
+    if (reuseBeforeDays != null && (!Number.isSafeInteger(reuseBeforeDays) || reuseBeforeDays < 1 || reuseBeforeDays > 3650)) {
+      throw new Error("reuseBeforeDays must be an integer between 1 and 3650");
+    }
+    if (reuseBeforeTime != null && (!(reuseBeforeTime instanceof Date) || Number.isNaN(reuseBeforeTime.getTime()))) {
+      throw new Error("reuseBeforeTime must be a valid Date");
+    }
+    if (reuseBeforeEid != null && (!Number.isSafeInteger(reuseBeforeEid) || reuseBeforeEid < 1)) {
+      throw new Error("reuseBeforeEid must be a positive safe integer");
+    }
+    const cutoffCount = [reuseBeforeDays, reuseBeforeTime, reuseBeforeEid].filter((value) => value != null).length;
+    if (cutoffCount > 1) {
+      throw new Error("Only one wallet reuse cutoff may be set");
+    }
+    if (reuseBeforeDays == null && reuseBeforeTime == null && reuseBeforeEid == null && reuseLineWallets) {
+      reuseOptions.reuseBeforeDays = DEFAULT_WALLET_REUSE_BEFORE_DAYS;
+    }
+    if ((reuseBeforeDays != null || reuseBeforeTime != null || reuseBeforeEid != null) && !reuseLineWallets) {
+      throw new Error("reuse cutoff options require reuseLineWallets=true");
+    }
+  }
+
+  async generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets = false, reuseOptions = {}) {
+    this.validateWalletReuseOptions(isOld, reuseLineWallets, reuseOptions);
     const { ctx } = this;
     const executeData = await this.getExecuteData(line);
     if (!executeData) throw new Error("No active boss; fund the pending boss and call start first");
@@ -389,7 +418,7 @@ class ExecuteSwap extends Service {
     }
 
     if (reuseLineWallets === true) {
-      return this.generateWalletsFromLineHistory(executeData, boss, amounts, assertLock);
+      return this.generateWalletsFromLineHistory(executeData, boss, amounts, assertLock, reuseOptions);
     }
     if (isOld === true) {
       return this.generateWalletsFromAddressPool(line, executeData, boss, amounts, assertLock);
@@ -597,15 +626,37 @@ class ExecuteSwap extends Service {
     ));
   }
 
-  async generateWalletsFromLineHistory(executeData, boss, amounts, assertLock) {
+  async generateWalletsFromLineHistory(executeData, boss, amounts, assertLock, reuseOptions = {}) {
     const { ExecuteWallet, ExecuteWalletHistory, ExecuteWalletAddress, ExecuteData } = this.ctx.model;
     const { line, eid } = executeData;
-    const histories = await ExecuteWalletHistory.find({
+    const historyFilter = {
       line,
       active: false,
       recycledAt: { $type: "date" },
       reusedByEid: { $exists: false },
-    }).sort({ eid: -1, recycledAt: -1, wid: 1, _id: 1 }).read("primary").lean();
+    };
+    const reuseBeforeDays = reuseOptions.reuseBeforeTime != null || reuseOptions.reuseBeforeEid != null
+      ? null
+      : (reuseOptions.reuseBeforeDays ?? DEFAULT_WALLET_REUSE_BEFORE_DAYS);
+    if (reuseBeforeDays != null) {
+      const cutoffDate = new Date(Date.now() - reuseBeforeDays * 24 * 60 * 60 * 1000);
+      historyFilter.recycledAt = { $type: "date", $lte: cutoffDate };
+    }
+    if (reuseOptions.reuseBeforeTime != null) {
+      historyFilter.recycledAt = { $type: "date", $lt: reuseOptions.reuseBeforeTime };
+    }
+    if (reuseOptions.reuseBeforeEid != null) {
+      historyFilter.eid = { $lt: reuseOptions.reuseBeforeEid };
+    }
+    historyFilter.hasTransaction = true;
+    historyFilter.$or = [
+      { reuseCount: { $lt: 1 } },
+      { reuseCount: { $exists: false } },
+    ];
+    const histories = await ExecuteWalletHistory.find(historyFilter)
+      .sort({ eid: 1, recycledAt: 1, wid: 1, _id: 1 })
+      .read("primary")
+      .lean();
     const candidates = [];
     for (const history of histories) {
       await assertLock();
@@ -627,7 +678,12 @@ class ExecuteSwap extends Service {
       if (candidates.length === amounts.length) break;
     }
     if (candidates.length < amounts.length) {
-      throw new Error(`Not enough recycled wallets for line ${line}: need ${amounts.length}, found ${candidates.length}`);
+      const cutoffDescription = reuseOptions.reuseBeforeEid != null
+        ? `eid < ${reuseOptions.reuseBeforeEid}`
+        : reuseOptions.reuseBeforeTime != null
+          ? `recycled before ${reuseOptions.reuseBeforeTime.toISOString()}`
+          : `recycled at least ${reuseOptions.reuseBeforeDays ?? DEFAULT_WALLET_REUSE_BEFORE_DAYS} days ago`;
+      throw new Error(`Not enough recycled wallets for line ${line} (${cutoffDescription}): need ${amounts.length}, found ${candidates.length}`);
     }
 
     const now = new Date();
@@ -653,9 +709,18 @@ class ExecuteSwap extends Service {
               isActive: false,
               createTime: history.createTime,
               privateKey: history.privateKey,
+              hasTransaction: Boolean(history.hasTransaction),
+              reuseCount: Number(history.reuseCount || 0),
+              ...(history.lastTradeAt ? { lastTradeAt: history.lastTradeAt } : {}),
+              ...(history.lastTradeSignature ? { lastTradeSignature: history.lastTradeSignature } : {}),
               ...(history.walletAddressId ? { walletAddressId: history.walletAddressId } : {}),
             },
-            $unset: { reusedFromEid: 1, reusedFromWid: 1 },
+            $unset: {
+              reusedFromEid: 1,
+              reusedFromWid: 1,
+              ...(history.lastTradeAt ? {} : { lastTradeAt: 1 }),
+              ...(history.lastTradeSignature ? {} : { lastTradeSignature: 1 }),
+            },
           },
           writeOptions,
         );
@@ -706,7 +771,17 @@ class ExecuteSwap extends Service {
         await assertLock();
         const wid = index + 1;
         const claimed = await ExecuteWalletHistory.updateOne(
-          { _id: history._id, active: false, recycledAt: history.recycledAt, reusedByEid: { $exists: false } },
+          {
+            _id: history._id,
+            active: false,
+            hasTransaction: true,
+            recycledAt: history.recycledAt,
+            reusedByEid: { $exists: false },
+            $or: [
+              { reuseCount: { $lt: 1 } },
+              { reuseCount: { $exists: false } },
+            ],
+          },
           { $set: { reusedByEid: eid, reusedByWid: wid } },
           writeOptions,
         );
@@ -746,7 +821,9 @@ class ExecuteSwap extends Service {
               ...(history.walletAddressId ? { walletAddressId: history.walletAddressId } : {}),
               reusedFromEid: history.eid,
               reusedFromWid: history.wid,
+              reuseCount: 1,
             },
+            $unset: { lastTradeAt: 1, lastTradeSignature: 1 },
           },
           writeOptions,
         );
@@ -950,7 +1027,11 @@ class ExecuteSwap extends Service {
             address: wallet.address,
             privateKey: bs58.encode(wallet.keypair.secretKey),
             active: false,
-            createTime: currentWallet.createTime || now,
+            hasTransaction: Boolean(currentWallet.hasTransaction),
+            reuseCount: Number(currentWallet.reuseCount || 0),
+            createTime: currentWallet.createTime || currentWallet._id.getTimestamp(),
+            ...(currentWallet.lastTradeAt ? { lastTradeAt: currentWallet.lastTradeAt } : {}),
+            ...(currentWallet.lastTradeSignature ? { lastTradeSignature: currentWallet.lastTradeSignature } : {}),
             recycledAt: now,
             walletAddressId: poolRecord._id,
           },
@@ -1039,6 +1120,9 @@ class ExecuteSwap extends Service {
       return true;
     }
 
+    const walletAddresses = [...new Set(wallets.map((wallet) => wallet.address || wallet.keypair?.publicKey?.toBase58()).filter(Boolean))];
+    const markWalletsUsed = async () => this.markWalletsAsTransacted(walletAddresses);
+
     if (amm === RAYDIUM_CPMM_NAME) {
       await ctx.service.raydiumCpmm.batchBuyToken(
         token,
@@ -1046,6 +1130,7 @@ class ExecuteSwap extends Service {
         type,
         sendOptions,
       );
+      await markWalletsUsed();
     } else if (amm === RAYDIUM_LANUCH_NAME) {
       await ctx.service.raydiumLaunch.batchBuyToken(
         token,
@@ -1053,6 +1138,7 @@ class ExecuteSwap extends Service {
         type,
         sendOptions,
       );
+      await markWalletsUsed();
     } else if (amm === PUMP_AMM_NAME) {
       await ctx.service.pumpAMM.batchBuyToken(
         token,
@@ -1060,6 +1146,7 @@ class ExecuteSwap extends Service {
         type,
         sendOptions,
       );
+      await markWalletsUsed();
     } else if (amm === PUMP_FUN_NAME) {
       await ctx.service.pumpfun.batchBuyToken(
         token,
@@ -1067,10 +1154,30 @@ class ExecuteSwap extends Service {
         type,
         sendOptions,
       );
+      await markWalletsUsed();
     } else {
       throw new Error("Not pump token");
     }
     return true;
+  }
+
+  async markWalletsAsTransacted(addresses) {
+    const uniqueAddresses = [...new Set((addresses || []).filter(Boolean))];
+    if (uniqueAddresses.length === 0) return;
+    const { ExecuteWallet, ExecuteWalletHistory } = this.ctx.model;
+    const writeOptions = { writeConcern: { w: 1, j: true } };
+    await Promise.all([
+      ExecuteWallet.updateMany(
+        { address: { $in: uniqueAddresses } },
+        { $set: { hasTransaction: true } },
+        writeOptions,
+      ),
+      ExecuteWalletHistory.updateMany(
+        { address: { $in: uniqueAddresses }, active: false },
+        { $set: { hasTransaction: true } },
+        writeOptions,
+      ),
+    ]);
   }
 
   getWalletBuyType(wallet) {
@@ -1281,6 +1388,7 @@ class ExecuteSwap extends Service {
       } else {
         throw new Error("Not pump token");
       }
+      await this.markWalletsAsTransacted(wallets.map((wallet) => wallet.address));
       if (sellType === "all") {
         await ctx.model.ExecuteToken.updateOne(
           { tid: tokenInfo.tid },
@@ -1310,31 +1418,41 @@ class ExecuteSwap extends Service {
       (item) => item.publicKey.toBase58() === walletAddress,
     );
     if (wallet) {
-      const wallets = [wallet];
+      const selectedWallets = [wallet];
       if (tokenInfo.amm === RAYDIUM_CPMM_NAME) {
-        const res = await ctx.service.raydiumCpmm.batchBuyToken(
+        await ctx.service.raydiumCpmm.batchBuyToken(
           token,
-          wallets,
+          selectedWallets,
+          "",
+          sendOptions,
+        );
+      } else if (tokenInfo.amm === RAYDIUM_LANUCH_NAME) {
+        await ctx.service.raydiumLaunch.batchBuyToken(
+          token,
+          selectedWallets,
           "",
           sendOptions,
         );
       } else if (tokenInfo.amm === PUMP_AMM_NAME) {
-        const res = await ctx.service.pumpAMM.batchBuyToken(
+        await ctx.service.pumpAMM.batchBuyToken(
           token,
-          wallets,
+          selectedWallets,
           "",
           sendOptions,
         );
       } else if (tokenInfo.amm === PUMP_FUN_NAME) {
-        const res = await ctx.service.pumpfun.batchBuyToken(
+        await ctx.service.pumpfun.batchBuyToken(
           token,
-          wallets,
+          selectedWallets,
           "",
           sendOptions,
         );
       } else {
         throw new Error("Not amm");
       }
+      await this.markWalletsAsTransacted([
+        wallet.address || wallet.publicKey?.toBase58() || wallet.keypair?.publicKey?.toBase58(),
+      ]);
       return true;
     } else {
       throw new Error("There are not wallets to buy");
@@ -1370,6 +1488,8 @@ class ExecuteSwap extends Service {
     const wallets = [wallet];
     if (tokenInfo.amm === RAYDIUM_CPMM_NAME) {
       await ctx.service.raydiumCpmm.batchSellToken(token, wallets, "", sellPercent);
+    } else if (tokenInfo.amm === RAYDIUM_LANUCH_NAME) {
+      await ctx.service.raydiumLaunch.batchSellToken(token, wallets, "", sellPercent);
     } else if (tokenInfo.amm === PUMP_AMM_NAME) {
       await ctx.service.pumpAMM.batchSellToken(token, wallets, "", sellPercent);
     } else if (tokenInfo.amm === PUMP_FUN_NAME) {
@@ -1377,6 +1497,9 @@ class ExecuteSwap extends Service {
     } else {
       throw new Error("Not amm");
     }
+    await this.markWalletsAsTransacted([
+      wallet.address || wallet.publicKey?.toBase58() || wallet.keypair?.publicKey?.toBase58(),
+    ]);
     return true;
   }
 

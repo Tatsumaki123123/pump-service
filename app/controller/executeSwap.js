@@ -21,12 +21,47 @@ class ExecuteSwap extends BaseController {
 
   async generateWallets() {
     const { ctx } = this;
-    const { line, isOld = false, reuseLineWallets = false } = ctx.request.body;
+    const {
+      line,
+      isOld = false,
+      reuseLineWallets = false,
+      reuseBeforeDays,
+      reuseBeforeTime,
+      reuseBeforeEid,
+    } = ctx.request.body;
     if (typeof isOld !== "boolean" || typeof reuseLineWallets !== "boolean") {
       throw new Error("isOld and reuseLineWallets must be booleans");
     }
+    if (reuseBeforeDays != null && (!Number.isSafeInteger(reuseBeforeDays) || reuseBeforeDays < 1 || reuseBeforeDays > 3650)) {
+      throw new Error("reuseBeforeDays must be an integer between 1 and 3650");
+    }
+    if (
+      reuseBeforeTime != null &&
+      (typeof reuseBeforeTime !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(reuseBeforeTime) ||
+        Number.isNaN(Date.parse(reuseBeforeTime)))
+    ) {
+      throw new Error("reuseBeforeTime must be an ISO-8601 datetime with timezone");
+    }
+    if (reuseBeforeEid != null && (!Number.isSafeInteger(reuseBeforeEid) || reuseBeforeEid < 1)) {
+      throw new Error("reuseBeforeEid must be a positive safe integer");
+    }
+    const cutoffCount = [reuseBeforeDays, reuseBeforeTime, reuseBeforeEid].filter((value) => value != null).length;
+    if (cutoffCount > 1) {
+      throw new Error("Only one of reuseBeforeDays, reuseBeforeTime, or reuseBeforeEid may be set");
+    }
+    if ((reuseBeforeDays != null || reuseBeforeTime != null || reuseBeforeEid != null) && !reuseLineWallets) {
+      throw new Error("reuse cutoff options require reuseLineWallets=true");
+    }
     if (line) {
-      const res = await ctx.service.executeSwap.generateWallets(line, isOld, reuseLineWallets);
+      const res = await ctx.service.executeSwap.generateWallets(line, isOld, reuseLineWallets, {
+        ...(reuseLineWallets && reuseBeforeDays == null && reuseBeforeTime == null && reuseBeforeEid == null
+          ? { reuseBeforeDays: 5 }
+          : {}),
+        ...(reuseBeforeDays == null ? {} : { reuseBeforeDays }),
+        ...(reuseBeforeTime == null ? {} : { reuseBeforeTime: new Date(reuseBeforeTime) }),
+        ...(reuseBeforeEid == null ? {} : { reuseBeforeEid }),
+      });
       this.success(res);
     } else {
       throw new Error("Params error");
