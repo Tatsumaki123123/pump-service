@@ -250,11 +250,15 @@ async function upsertAggregates(app, exchange, aggregates, trackedSet, options =
       // graduatedAt 只在「首次确认毕业」时写一次，绝不用 null 覆盖已有值。
       if (item.graduatedAt) set.graduatedAt = item.graduatedAt;
 
+      // 内盘仅 create 事件能插入；旧交易只更新仍在保留窗口内的记录。
+      const upsert = exchange !== "pump_fun" || item.createAt > 0;
+      const filter = { exchange, token: item.token };
+      if (!upsert) filter.createAt = { $gte: options.tokenLookupCutoff ?? 1 };
       ops.push({
         updateOne: {
-          filter: { exchange, token: item.token },
+          filter,
           update: { $set: set, $max: { lastAt: item.lastAt || 0 } },
-          upsert: true,
+          upsert,
         },
       });
     }

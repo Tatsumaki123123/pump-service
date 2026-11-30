@@ -8,6 +8,12 @@ const { retrieveEnvVariable } = require("../utils/utils");
 
 const constants = {};
 
+constants.WALLET_SOURCES = Object.freeze({
+  NEW: "new",
+  ADDRESS_POOL: "addressPool",
+  LINE_HISTORY: "lineHistory",
+});
+
 const RPC_URL = retrieveEnvVariable("RPC_URL");
 constants.RPC_URL = RPC_URL;
 const WSS_RPC_URL = retrieveEnvVariable("WSS_RPC_URL");

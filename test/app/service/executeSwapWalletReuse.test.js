@@ -7,6 +7,114 @@ process.env.JITO_RPC = process.env.JITO_RPC || "http://127.0.0.1:8899";
 const bs58 = require("bs58");
 const { Keypair } = require("@solana/web3.js");
 const ExecuteSwap = require("../../../app/service/executeSwap");
+const ExecuteSwapController = require("../../../app/controller/executeSwap");
+
+describe("executeSwap wallet source selection", () => {
+  function mockController(body) {
+    const calls = [];
+    const controller = Object.create(ExecuteSwapController.prototype);
+    controller.ctx = {
+      request: { body },
+      throw(status, message) { throw Object.assign(new Error(message), { status }); },
+      service: { executeSwap: { generateWallets: async (...args) => { calls.push(args); return true; } } },
+    };
+    return { controller, calls };
+  }
+
+  it("accepts the three wallet sources and defaults to new", async () => {
+    for (const walletSource of [undefined, "new", "addressPool", "lineHistory"]) {
+      const { controller, calls } = mockController(walletSource ? { line: 1, walletSource } : { line: 1 });
+      await controller.generateWallets();
+      assert.deepEqual(calls, [[1, walletSource ?? "new", {}]]);
+      assert.deepEqual(controller.ctx.body, { code: 0, data: true });
+    }
+  });
+
+  it("rejects obsolete fields and invalid sources instead of creating new wallets", async () => {
+    const invalid = [
+      [{ isOld: false }, /no longer supported/],
+      [{ reuseLineWallets: true }, /no longer supported/],
+      [{ walletSource: "lineHistory", reuseLineWallets: null }, /no longer supported/],
+      [{ walletSource: "unknown" }, /walletSource must be/],
+      [{ walletSource: true }, /walletSource must be/],
+      [{ walletSource: null }, /walletSource must be/],
+    ];
+    for (const [body, message] of invalid) {
+      const { controller, calls } = mockController({ ...body, line: 1 });
+      await assert.rejects(() => controller.generateWallets(), { status: 400, message });
+      assert.deepEqual(calls, []);
+    }
+  });
+
+  it("only accepts one valid reuse cutoff in lineHistory mode", async () => {
+    const value = "2026-11-24T00:00:00+08:00";
+    const { controller, calls } = mockController({ line: 1, walletSource: "lineHistory", reuseBeforeTime: value });
+    await controller.generateWallets();
+    assert.deepEqual(calls, [[1, "lineHistory", { reuseBeforeTime: new Date(value) }]]);
+
+    for (const [body, message] of [
+      [{ reuseBeforeEid: 10 }, /require walletSource=lineHistory/],
+      [{ walletSource: "addressPool", reuseBeforeDays: 5 }, /require walletSource=lineHistory/],
+      [{ walletSource: "lineHistory", reuseBeforeDays: 5, reuseBeforeEid: 10 }, /Only one/],
+      [{ walletSource: "lineHistory", reuseBeforeTime: "2026-11-24T00:00:00" }, /ISO-8601/],
+    ]) {
+      const invalid = mockController({ ...body, line: 1 });
+      await assert.rejects(() => invalid.controller.generateWallets(), { status: 400, message });
+      assert.deepEqual(invalid.calls, []);
+    }
+  });
+
+  function mockService(walletsExist = false) {
+    const boss = Keypair.generate();
+    const executeData = { line: 1, eid: 20, privateKey: bs58.encode(boss.secretKey), walletsExist };
+    const service = Object.create(ExecuteSwap.prototype);
+    const assertLock = async () => {};
+    service.ctx = { model: { ExecuteWallet: { exists: () => ({ read: async () => null }) } } };
+    service.withBossFundsLock = async (line, fn) => {
+      assert.equal(line, executeData.line);
+      return fn(assertLock);
+    };
+    service.getExecuteData = async () => executeData;
+    service.getWalletConfig = async () => [{ transferAmount: 0.5 }];
+    const expected = [executeData, boss, [0.5], assertLock];
+    const check = (actual, args = expected) => {
+      assert.equal(actual.length, args.length);
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === boss) assert.ok(actual[i].publicKey.equals(boss.publicKey));
+        else assert.deepEqual(actual[i], args[i]);
+      }
+    };
+    service.generateNewExecuteWallets = async (...args) => { check(args); return "new"; };
+    service.generateWalletsFromAddressPool = async (...args) => { check(args, [1, ...expected]); return "addressPool"; };
+    service.generateWalletsFromLineHistory = async (...args) => { check(args, [...expected, { reuseBeforeEid: 10 }]); return "lineHistory"; };
+    service.refillExecuteWallets = async (...args) => { check(args); return "refill"; };
+    return service;
+  }
+
+  it("dispatches each source under the line lock without changing inputs", async () => {
+    const service = mockService();
+    assert.equal(await service.generateWallets(1), "new");
+    assert.equal(await service.generateWallets(1, "new"), "new");
+    assert.equal(await service.generateWallets(1, "addressPool"), "addressPool");
+    const options = Object.freeze({ reuseBeforeEid: 10 });
+    assert.equal(await service.generateWallets(1, "lineHistory", options), "lineHistory");
+  });
+
+  it("keeps the refill branch independent of the wallet source", async () => {
+    const service = mockService(true);
+    for (const source of ["new", "addressPool", "lineHistory"]) {
+      assert.equal(await service.generateWallets(1, source), "refill");
+    }
+  });
+
+  it("rejects invalid direct calls before taking the line lock", async () => {
+    const service = Object.create(ExecuteSwap.prototype);
+    service.withBossFundsLock = async () => assert.fail("the lock must not be taken");
+    await assert.rejects(() => service.generateWallets(1, false, true), /walletSource must be/);
+    await assert.rejects(() => service.generateWallets(1, "new", { reuseBeforeDays: 5 }), /require walletSource=lineHistory/);
+    await assert.rejects(() => service.generateWallets(1, "lineHistory", { reuseBeforeDays: 5, reuseBeforeEid: 10 }), /Only one/);
+  });
+});
 
 describe("executeSwap same-line wallet reuse", () => {
   it("reassigns a recycled address in place and preserves its old batch history", async () => {

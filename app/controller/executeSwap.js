@@ -4,7 +4,7 @@ const { Controller } = require("egg");
 const BaseController = require("./base");
 const { Keypair } = require("@solana/web3.js");
 const bs58 = require("bs58");
-const { connection } = require("../constants");
+const { connection, WALLET_SOURCES } = require("../constants");
 const { closeAllTokenAccounts } = require("../utils/solana");
 
 class ExecuteSwap extends BaseController {
@@ -21,19 +21,22 @@ class ExecuteSwap extends BaseController {
 
   async generateWallets() {
     const { ctx } = this;
+    const body = ctx.request.body ?? {};
     const {
       line,
-      isOld = false,
-      reuseLineWallets = false,
+      walletSource = WALLET_SOURCES.NEW,
       reuseBeforeDays,
       reuseBeforeTime,
       reuseBeforeEid,
-    } = ctx.request.body;
-    if (typeof isOld !== "boolean" || typeof reuseLineWallets !== "boolean") {
-      throw new Error("isOld and reuseLineWallets must be booleans");
+    } = body;
+    if (Object.hasOwn(body, "isOld") || Object.hasOwn(body, "reuseLineWallets")) {
+      ctx.throw(400, "isOld and reuseLineWallets are no longer supported; use walletSource");
+    }
+    if (!Object.values(WALLET_SOURCES).includes(walletSource)) {
+      ctx.throw(400, "walletSource must be new, addressPool, or lineHistory");
     }
     if (reuseBeforeDays != null && (!Number.isSafeInteger(reuseBeforeDays) || reuseBeforeDays < 1 || reuseBeforeDays > 3650)) {
-      throw new Error("reuseBeforeDays must be an integer between 1 and 3650");
+      ctx.throw(400, "reuseBeforeDays must be an integer between 1 and 3650");
     }
     if (
       reuseBeforeTime != null &&
@@ -41,31 +44,27 @@ class ExecuteSwap extends BaseController {
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(reuseBeforeTime) ||
         Number.isNaN(Date.parse(reuseBeforeTime)))
     ) {
-      throw new Error("reuseBeforeTime must be an ISO-8601 datetime with timezone");
+      ctx.throw(400, "reuseBeforeTime must be an ISO-8601 datetime with timezone");
     }
     if (reuseBeforeEid != null && (!Number.isSafeInteger(reuseBeforeEid) || reuseBeforeEid < 1)) {
-      throw new Error("reuseBeforeEid must be a positive safe integer");
+      ctx.throw(400, "reuseBeforeEid must be a positive safe integer");
     }
     const cutoffCount = [reuseBeforeDays, reuseBeforeTime, reuseBeforeEid].filter((value) => value != null).length;
     if (cutoffCount > 1) {
-      throw new Error("Only one of reuseBeforeDays, reuseBeforeTime, or reuseBeforeEid may be set");
+      ctx.throw(400, "Only one of reuseBeforeDays, reuseBeforeTime, or reuseBeforeEid may be set");
     }
-    if ((reuseBeforeDays != null || reuseBeforeTime != null || reuseBeforeEid != null) && !reuseLineWallets) {
-      throw new Error("reuse cutoff options require reuseLineWallets=true");
+    if (cutoffCount > 0 && walletSource !== WALLET_SOURCES.LINE_HISTORY) {
+      ctx.throw(400, "reuse cutoff options require walletSource=lineHistory");
     }
-    if (line) {
-      const res = await ctx.service.executeSwap.generateWallets(line, isOld, reuseLineWallets, {
-        ...(reuseLineWallets && reuseBeforeDays == null && reuseBeforeTime == null && reuseBeforeEid == null
-          ? { reuseBeforeDays: 5 }
-          : {}),
-        ...(reuseBeforeDays == null ? {} : { reuseBeforeDays }),
-        ...(reuseBeforeTime == null ? {} : { reuseBeforeTime: new Date(reuseBeforeTime) }),
-        ...(reuseBeforeEid == null ? {} : { reuseBeforeEid }),
-      });
-      this.success(res);
-    } else {
-      throw new Error("Params error");
+    if (!line) {
+      ctx.throw(400, "Params error");
     }
+    const res = await ctx.service.executeSwap.generateWallets(line, walletSource, {
+      ...(reuseBeforeDays == null ? {} : { reuseBeforeDays }),
+      ...(reuseBeforeTime == null ? {} : { reuseBeforeTime: new Date(reuseBeforeTime) }),
+      ...(reuseBeforeEid == null ? {} : { reuseBeforeEid }),
+    });
+    this.success(res);
   }
 
   async generateWalletAddresses() {

@@ -15,7 +15,7 @@ const {
   Connection,
 } = require("@solana/web3.js");
 
-const { connection, usdc } = require("../constants");
+const { connection, usdc, WALLET_SOURCES } = require("../constants");
 const { initSdk } = require("../constants/raydium");
 
 const {
@@ -356,16 +356,16 @@ class ExecuteSwap extends Service {
   }
 
   /** Step 2: generate, allocate, or reuse execution wallets. */
-  async generateWallets(line, isOld = false, reuseLineWallets = false, reuseOptions = {}) {
-    this.validateWalletReuseOptions(isOld, reuseLineWallets, reuseOptions);
+  async generateWallets(line, walletSource = WALLET_SOURCES.NEW, reuseOptions = {}) {
+    this.validateWalletGenerationOptions(walletSource, reuseOptions);
     return this.withBossFundsLock(line, (assertLock) =>
-      this.generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets, reuseOptions),
+      this.generateWalletsUnderLock(line, walletSource, assertLock, reuseOptions),
     );
   }
 
-  validateWalletReuseOptions(isOld, reuseLineWallets, reuseOptions = {}) {
-    if (isOld === true && reuseLineWallets === true) {
-      throw new Error("isOld and reuseLineWallets cannot both be true");
+  validateWalletGenerationOptions(walletSource, reuseOptions) {
+    if (!Object.values(WALLET_SOURCES).includes(walletSource)) {
+      throw new Error("walletSource must be new, addressPool, or lineHistory");
     }
     if (!reuseOptions || typeof reuseOptions !== "object" || Array.isArray(reuseOptions)) {
       throw new Error("wallet reuse options must be an object");
@@ -384,16 +384,12 @@ class ExecuteSwap extends Service {
     if (cutoffCount > 1) {
       throw new Error("Only one wallet reuse cutoff may be set");
     }
-    if (reuseBeforeDays == null && reuseBeforeTime == null && reuseBeforeEid == null && reuseLineWallets) {
-      reuseOptions.reuseBeforeDays = DEFAULT_WALLET_REUSE_BEFORE_DAYS;
-    }
-    if ((reuseBeforeDays != null || reuseBeforeTime != null || reuseBeforeEid != null) && !reuseLineWallets) {
-      throw new Error("reuse cutoff options require reuseLineWallets=true");
+    if (cutoffCount > 0 && walletSource !== WALLET_SOURCES.LINE_HISTORY) {
+      throw new Error("reuse cutoff options require walletSource=lineHistory");
     }
   }
 
-  async generateWalletsUnderLock(line, isOld, assertLock, reuseLineWallets = false, reuseOptions = {}) {
-    this.validateWalletReuseOptions(isOld, reuseLineWallets, reuseOptions);
+  async generateWalletsUnderLock(line, walletSource, assertLock, reuseOptions) {
     const { ctx } = this;
     const executeData = await this.getExecuteData(line);
     if (!executeData) throw new Error("No active boss; fund the pending boss and call start first");
@@ -417,13 +413,17 @@ class ExecuteSwap extends Service {
       throw new Error("wallets already exist for this execute batch; reconcile funding before retrying");
     }
 
-    if (reuseLineWallets === true) {
+    if (walletSource === WALLET_SOURCES.LINE_HISTORY) {
       return this.generateWalletsFromLineHistory(executeData, boss, amounts, assertLock, reuseOptions);
     }
-    if (isOld === true) {
+    if (walletSource === WALLET_SOURCES.ADDRESS_POOL) {
       return this.generateWalletsFromAddressPool(line, executeData, boss, amounts, assertLock);
     }
+    return this.generateNewExecuteWallets(executeData, boss, amounts, assertLock);
+  }
 
+  async generateNewExecuteWallets(executeData, boss, amounts, assertLock) {
+    const { ctx } = this;
     const dbData = amounts.map((_, index) => {
       const keypair = Keypair.generate();
       return {

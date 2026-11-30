@@ -28,6 +28,7 @@ const { buildTailStats, toAveToken, TAIL_RETENTION_MS } = require("./aveShape");
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const TOKEN_LOOKUP_BATCH = 1000;
 // 外盘在内存里筛，按 AMM 最新成交截取活跃候选
 const OUT_CANDIDATE_LIMIT = 5000;
 
@@ -200,7 +201,6 @@ class PfdManager {
     this.ingestRunning = false;
 
     this._coverage = new Map();
-    this._tracked = { pump_fun: new Set(), pump_amm: new Set() };
     this._tail = [];
     this._initPromise = null;
     this._currentHourFetchedAt = new Map();
@@ -224,13 +224,20 @@ class PfdManager {
     return this._initPromise;
   }
 
+  _retentionCutoff(now = Date.now()) {
+    return now - (this.warmDays + 2) * DAY_MS;
+  }
+
   async _init() {
     const Coverage = this.app.model.PfdCoverage;
-    const Token = this.app.model.PfdToken;
+    const firstHour = slotKeyOf(this._retentionCutoff());
 
     const coverages = await Coverage.find({}).lean();
     for (const doc of coverages) {
-      this._coverage.set(doc.exchange, new Set(doc.hours || []));
+      this._coverage.set(
+        doc.exchange,
+        new Set((doc.hours || []).filter((key) => key >= firstHour)),
+      );
       if (doc.stats && doc.stats.creditDate && doc.stats.creditDate === this._today()) {
         this._creditsUsedToday = {
           date: doc.stats.creditDate,
@@ -241,23 +248,9 @@ class PfdManager {
     if (!this._coverage.has("pump_fun")) this._coverage.set("pump_fun", new Set());
     if (!this._coverage.has("pump_amm")) this._coverage.set("pump_amm", new Set());
 
-    // 已入库的 token 集合：决定后续小时里「没有 create 事件的旧 token」还要不要更新
-    // 30 天窗口大约 80 万个 token，这里只取两个字段并排除 _id，避免启动时内存占用过高
-    const since = Date.now() - (this.warmDays + 2) * DAY_MS;
-    const tokens = await Token.find(
-      { exchange: "pump_fun", createAt: { $gte: since } },
-      { _id: 0, token: 1, graduatedAt: 1 },
-    ).lean();
-    for (const row of tokens) {
-      this._tracked.pump_fun.add(row.token);
-      if (row.graduatedAt) this._tracked.pump_amm.add(row.token);
-    }
+    this.logger.info(`[pfd] ready: pump_fun hours=${this._coverage.get("pump_fun").size}`);
 
-    this.logger.info(
-      `[pfd] ready: pump_fun tracked=${this._tracked.pump_fun.size} hours=${this._coverage.get("pump_fun").size}`,
-    );
-
-    // 用已缓存的文件重建「最近两小时」逐笔缓冲，不下载、不写库
+    // 重建最近两小时的逐笔缓冲；优先用磁盘缓存，不写库。
     await this._rebuildTail().catch((error) => {
       this.logger.warn(`[pfd] rebuild tail failed: ${error.message}`);
     });
@@ -286,15 +279,24 @@ class PfdManager {
     return Boolean(set && set.has(key));
   }
 
+  _pruneMemoryCoverage(firstHour) {
+    for (const covered of this._coverage.values()) {
+      for (const key of covered) {
+        if (key < firstHour) covered.delete(key);
+      }
+    }
+  }
+
   async _markIngested(exchange, keys) {
     if (!keys.length) return;
+    const firstHour = slotKeyOf(this._retentionCutoff());
+    this._pruneMemoryCoverage(firstHour);
     let set = this._coverage.get(exchange);
     if (!set) {
       set = new Set();
       this._coverage.set(exchange, set);
     }
     const fresh = keys.filter((key) => !set.has(key));
-    fresh.forEach((key) => set.add(key));
     if (!fresh.length) return;
 
     await this.app.model.PfdCoverage.updateOne(
@@ -309,6 +311,11 @@ class PfdManager {
       },
       { upsert: true },
     );
+    // 早于保留窗口的手动补数仍记录在库里，但不常驻内存。
+    const keepFrom = slotKeyOf(this._retentionCutoff());
+    for (const key of fresh) {
+      if (key >= keepFrom) set.add(key);
+    }
   }
 
   async _markError(exchange, error) {
@@ -372,6 +379,31 @@ class PfdManager {
 
   // ---------------------------------------------------------------- 采集
 
+  async _persistSlotAggregates(exchange, list, options) {
+    const Token = this.app.model.PfdToken;
+    const since = options.tokenLookupCutoff ?? this._retentionCutoff();
+    const isCreate = (item) => exchange === "pump_fun" && item.createAt > 0;
+    for (let start = 0; start < list.length; start += TOKEN_LOOKUP_BATCH) {
+      const batch = list.slice(start, start + TOKEN_LOOKUP_BATCH);
+      const candidates = batch.filter((item) => !isCreate(item)).map((item) => item.token);
+      // 只查当前批候选；内盘旧币和 AMM 都以已入库的 pump_fun token 为准。
+      const found = candidates.length
+        ? await Token.find(
+            { exchange: "pump_fun", token: { $in: candidates }, createAt: { $gte: since } },
+            { _id: 0, token: 1 },
+          ).lean()
+        : [];
+      const existing = new Set(found.map((item) => item.token));
+      const keep = batch.filter((item) => isCreate(item) || existing.has(item.token));
+      if (keep.length) {
+        await upsertAggregates(this.app, exchange, keep, null, {
+          solUsd: options.solUsd || 0,
+          tokenLookupCutoff: since,
+        });
+      }
+    }
+  }
+
   async _ingestSlot(exchange, slot, options = {}) {
     const columns =
       exchange === "pump_amm" ? PUMP_AMM_COLUMNS : PUMP_FUN_COLUMNS;
@@ -389,26 +421,7 @@ class PfdManager {
     const list = aggregator.finalize();
 
     if (options.persistIndex !== false) {
-      const tracked = this._tracked.pump_fun;
-      let keep;
-      if (exchange === "pump_fun") {
-        // create 事件是「新 token」的唯一可靠来源；其余只在已跟踪时才更新
-        keep = list.filter((item) => item.createAt > 0 || tracked.has(item.token));
-      } else {
-        keep = list.filter((item) => tracked.has(item.token));
-      }
-      await upsertAggregates(this.app, exchange, keep, null, {
-        solUsd: options.solUsd || 0,
-      });
-      if (exchange === "pump_fun") {
-        for (const item of keep) {
-          if (item.createAt > 0) {
-            tracked.add(item.token);
-            if (item.graduatedAt) this._tracked.pump_amm.add(item.token);
-          }
-          if (item.graduatedAt) this._tracked.pump_amm.add(item.token);
-        }
-      }
+      await this._persistSlotAggregates(exchange, list, options);
     }
 
     return { ...result, tokens: list.length };
@@ -448,10 +461,25 @@ class PfdManager {
       return { downloaded: 0, missing: 0, keys: [], skipped: "out-of-range" };
     }
 
-    let slots = slotsBetween(clampedFrom, clampedTo);
-    let missing = slots.filter(
-      (slot) => !this._isIngested(exchange, slotKey(slot.date, slot.hour)),
-    );
+    const slots = slotsBetween(clampedFrom, clampedTo);
+    const retentionCutoff = this._retentionCutoff(now);
+    // 手动回补更老的区间时，后续小时仍要能更新本次较早小时写入的 token。
+    const tokenLookupCutoff = Math.min(retentionCutoff, slots[0].ts);
+    const firstHour = slotKeyOf(retentionCutoff);
+    this._pruneMemoryCoverage(firstHour);
+    let historicalCoverage;
+    if (slotKeyOf(clampedFrom) < firstHour) {
+      // 显式补更早的小时仍能识别已采集水位，不因内存淘汰而重复下载。
+      const doc = await this.app.model.PfdCoverage.findOne(
+        { exchange },
+        { _id: 0, hours: 1 },
+      ).lean();
+      historicalCoverage = new Set(doc?.hours || []);
+    }
+    let missing = slots.filter((slot) => {
+      const key = slotKey(slot.date, slot.hour);
+      return !this._isIngested(exchange, key) && !historicalCoverage?.has(key);
+    });
 
     const currentHourFetchedAt = this._currentHourFetchedAt.get(exchange) || 0;
     const needCurrentHour =
@@ -480,7 +508,7 @@ class PfdManager {
     const solUsd = persistIndex ? await this._solUsd() : 0;
     for (const slot of missing.slice(0, allow)) {
       try {
-        await this._ingestSlot(exchange, slot, { persistIndex, solUsd });
+        await this._ingestSlot(exchange, slot, { persistIndex, solUsd, tokenLookupCutoff });
         const key = slotKey(slot.date, slot.hour);
         done.push(key);
         pending.push(key);
@@ -523,6 +551,7 @@ class PfdManager {
         await this._ingestSlot(exchange, currentSlot, {
           persistIndex: true,
           solUsd,
+          tokenLookupCutoff,
           force: true,
           cache: false,
         });
@@ -557,6 +586,7 @@ class PfdManager {
 
     this.ingestRunning = true;
     const startedAt = Date.now();
+    const memoryBefore = process.memoryUsage();
     try {
       await this.ready();
       const from = startedAt - this.warmDays * DAY_MS;
@@ -604,13 +634,23 @@ class PfdManager {
       return this.lastIngest;
     } finally {
       this.ingestRunning = false;
+      const after = process.memoryUsage();
+      this.logger.info(
+        `[pfd] 采集内存 pid=${process.pid} ` +
+          `rss=${formatMb(memoryBefore.rss)}->${formatMb(after.rss)} ` +
+          `heapUsed=${formatMb(memoryBefore.heapUsed)}->${formatMb(after.heapUsed)} ` +
+          `arrayBuffers=${formatMb(memoryBefore.arrayBuffers)}->${formatMb(after.arrayBuffers)} ` +
+          `tailTrades=${this._tail.length}`,
+      );
     }
   }
 
   /** 清理超出窗口的旧数据，避免 Mongo 无限增长 */
   async prune() {
     const Token = this.app.model.PfdToken;
-    const cutoff = Date.now() - (this.warmDays + 2) * DAY_MS;
+    const cutoff = this._retentionCutoff();
+    const firstHour = slotKeyOf(cutoff);
+    this._pruneMemoryCoverage(firstHour);
 
     const [pumpFun, pumpAmm] = await Promise.all([
       Token.deleteMany({ exchange: "pump_fun", createAt: { $lt: cutoff } }),
@@ -621,7 +661,7 @@ class PfdManager {
     try {
       await this.app.model.PfdCoverage.updateMany(
         {},
-        { $pull: { hours: { $lt: slotKeyOf(cutoff) } } },
+        { $pull: { hours: { $lt: firstHour } } },
       );
     } catch (error) {
       this.logger.warn(`[pfd] 清理 coverage 失败: ${error.message}`);

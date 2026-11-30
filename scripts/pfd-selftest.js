@@ -11,6 +11,7 @@
  *  3. 5m/15m/1h 指标与 AVE 字段结构对齐
  *  4. Mongo 查询条件与市值区间换算
  *  5. 落库写入操作形态（幂等）
+ *  6. 分批识别旧 token，过期 token 和小时水位不随采集轮数累积
  */
 
 const assert = require("assert");
@@ -25,7 +26,7 @@ const {
   USDC,
 } = require("../app/libs/pfd/indexer");
 const { buildTailStats, toAveToken } = require("../app/libs/pfd/aveShape");
-const { buildTokenQuery, categoryMode } = require("../app/libs/pfd/manager");
+const { PfdManager, buildTokenQuery, categoryMode, slotKey } = require("../app/libs/pfd/manager");
 const { PfdStore } = require("../app/libs/pfd/store");
 
 const AVE_KEYS = [
@@ -164,6 +165,152 @@ addRow({
   token_mint: TOKEN_MINT_C,
   action: "",
 });
+
+async function checkIngestRetention() {
+  const hour = 60 * 60 * 1000;
+  const day = 24 * hour;
+  const docs = new Map();
+  const covered = new Map([["pump_fun", new Set()]]);
+  const lookups = [];
+  const logs = [];
+  const keyOf = (at) => {
+    const iso = new Date(at).toISOString();
+    return slotKey(iso.slice(0, 10), Number(iso.slice(11, 13)));
+  };
+  const firstAt = Math.floor(Date.now() / hour) * hour;
+  covered.get("pump_fun").add(keyOf(firstAt - 24 * day));
+  const manager = new PfdManager({
+    baseDir: __dirname,
+    config: { pumpFunData: { apiKey: "offline", warmDays: 20, ingestAmm: false } },
+    logger: { info: (line) => logs.push(line), warn() {}, error() {} },
+    model: {
+      PfdCoverage: {
+        find: () => ({ lean: async () => [...covered].map(([exchange, hours]) => ({ exchange, hours: [...hours] })) }),
+        findOne: ({ exchange }) => ({ lean: async () => ({ hours: [...(covered.get(exchange) || [])] }) }),
+        async updateOne({ exchange }, update) {
+          if (!covered.has(exchange)) covered.set(exchange, new Set());
+          for (const key of update.$addToSet.hours.$each) covered.get(exchange).add(key);
+        },
+        async updateMany(query, update) {
+          for (const hours of covered.values()) {
+            for (const key of hours) if (key < update.$pull.hours.$lt) hours.delete(key);
+          }
+        },
+      },
+      PfdToken: {
+        find(query, projection) {
+          assert.strictEqual(query.exchange, "pump_fun");
+          assert.deepStrictEqual(projection, { _id: 0, token: 1 });
+          assert.ok(query.token.$in.length > 0 && query.token.$in.length <= 1000);
+          lookups.push(query.token.$in.length);
+          return {
+            lean: async () => query.token.$in.filter((token) => {
+              const doc = docs.get(`pump_fun:${token}`);
+              return doc && doc.createAt >= query.createAt.$gte;
+            }).map((token) => ({ token })),
+          };
+        },
+        async bulkWrite(ops) {
+          for (const { updateOne } of ops) {
+            const { exchange, token } = updateOne.filter;
+            const key = `${exchange}:${token}`;
+            const previous = docs.get(key);
+            if (exchange === "pump_fun") {
+              assert.strictEqual(updateOne.upsert, Boolean(updateOne.update.$set.createAt));
+            }
+            const cutoff = updateOne.filter.createAt?.$gte;
+            const matches = previous && (cutoff === undefined || previous.createAt >= cutoff);
+            if (matches || updateOne.upsert) {
+              docs.set(key, {
+                ...previous,
+                ...updateOne.update.$set,
+                exchange,
+                lastAt: Math.max(previous?.lastAt || 0, updateOne.update.$max.lastAt),
+              });
+            }
+          }
+        },
+        async deleteMany({ exchange, createAt, lastAt }) {
+          let deletedCount = 0;
+          for (const [key, doc] of docs) {
+            if (doc.exchange !== exchange) continue;
+            if (createAt ? doc.createAt < createAt.$lt : doc.lastAt < lastAt.$lt) {
+              docs.delete(key);
+              deletedCount += 1;
+            }
+          }
+          return { deletedCount };
+        },
+      },
+    },
+  });
+  manager._rebuildTail = async () => {};
+  manager.pruneDiskCache = async () => ({ removed: 0 });
+  const realNow = Date.now;
+  try {
+    Date.now = () => firstAt;
+    await manager.ready();
+    assert.deepStrictEqual(lookups, [], "初始化不再扫描 token 库");
+    assert.strictEqual(manager._coverage.get("pump_fun").size, 0);
+    assert.strictEqual(manager._tracked, undefined);
+
+    const olderAt = firstAt - 24 * day;
+    const olderDate = new Date(olderAt).toISOString().slice(0, 10);
+    manager.store.getRange = async () => ({ start: olderDate, end: olderDate });
+    let summary = await manager.ensureRange("pump_fun", olderAt, olderAt, { dryRun: true });
+    assert.strictEqual(summary.missing, 0, "手动补历史时仍应识别已入库的小时");
+
+    for (let round = 0; round < 3; round += 1) {
+      const at = firstAt + round * 23 * day;
+      Date.now = () => at;
+      const token = `created-${round}`;
+      await manager._persistSlotAggregates("pump_fun", [{ token, createAt: at, priceQuote: 1 }], {});
+      const unknown = Array.from({ length: 1000 }, (_, i) => ({ token: `unknown-${i}`, priceQuote: 2 }));
+      await manager._persistSlotAggregates("pump_fun", [...unknown, { token, priceQuote: 3 }], {});
+      assert.deepStrictEqual(lookups.slice(-2), [1000, 1]);
+      assert.strictEqual(docs.get(`pump_fun:${token}`).priceQuote, 3);
+      await manager._persistSlotAggregates("pump_amm", [
+        { token, priceQuote: 4, lastAt: at },
+        { token: `created-${round - 1}`, priceQuote: 5, lastAt: at },
+      ], {});
+      assert.strictEqual(docs.get(`pump_amm:${token}`).priceQuote, 4);
+      if (round > 0) {
+        const expired = `created-${round - 1}`;
+        await manager._persistSlotAggregates("pump_fun", [{ token: expired, priceQuote: 9 }], {});
+        assert.strictEqual(docs.get(`pump_fun:${expired}`).priceQuote, 3, "已过窗口的 token 不再更新内盘");
+        assert.strictEqual(docs.get(`pump_amm:${expired}`).priceQuote, 4, "已过窗口的 token 不再更新 AMM");
+      }
+      const oldKey = keyOf(at - 24 * day);
+      const activeKey = keyOf(at - hour);
+      await manager._markIngested("pump_fun", [oldKey, activeKey]);
+      assert.ok(covered.get("pump_fun").has(oldKey), "允许显式补录历史水位");
+      const pruned = await manager.prune();
+      assert.strictEqual(pruned.pumpFun, round === 0 ? 0 : 1);
+      assert.deepStrictEqual([...docs.keys()], [`pump_fun:${token}`, `pump_amm:${token}`]);
+      assert.deepStrictEqual([...covered.get("pump_fun")], [activeKey]);
+      assert.deepStrictEqual([...manager._coverage.get("pump_fun")], [activeKey]);
+    }
+
+    const backfillAt = firstAt - 30 * day;
+    const backfillDate = new Date(backfillAt).toISOString().slice(0, 10);
+    manager.store.getRange = async () => ({ start: backfillDate, end: backfillDate });
+    manager._solUsd = async () => 0;
+    manager.cacheKeepHours = 0;
+    manager._ingestSlot = (exchange, slot, options) => manager._persistSlotAggregates(
+      exchange,
+      [{ token: "historical", ...(slot.ts === backfillAt ? { createAt: backfillAt, priceQuote: 1 } : { priceQuote: 2 }) }],
+      options,
+    );
+    summary = await manager.ensureRange("pump_fun", backfillAt, backfillAt + hour);
+    assert.strictEqual(summary.downloaded, 2);
+    assert.strictEqual(docs.get("pump_fun:historical").priceQuote, 2, "手动补数应保留同一历史区间内的后续更新");
+    assert.strictEqual(manager._coverage.get("pump_fun").size, 1);
+    assert.strictEqual((await manager.dailyIngest()).error, undefined);
+    assert.ok(logs.some((line) => line.includes(`采集内存 pid=${process.pid}`) && line.includes("heapUsed=") && line.includes("arrayBuffers=")));
+  } finally {
+    Date.now = realNow;
+  }
+}
 
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pfd-selftest-"));
@@ -354,6 +501,10 @@ async function main() {
   const opC = captured.find((op) => op.updateOne.filter.token === TOKEN_MINT_C);
   assert.ok(opC.updateOne.update.$set.graduatedAt > 0, "毕业 token 应写入 graduatedAt");
   console.log("✓ 落库：$set 幂等 + $max 防回退，graduatedAt 只写一次");
+
+  // ---- 7. 长期采集、历史回补与保留窗口
+  await checkIngestRetention();
+  console.log("采集保留窗口：三轮采集、分批查库、历史回补与内存日志验证通过");
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log("\n全部自测通过 ✅");

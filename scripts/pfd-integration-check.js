@@ -265,8 +265,8 @@ async function main() {
   }
   console.log(`✓ 按市值倒序排序正确（${small.list.length} 条）`);
 
-  // 外盘分支：本用例没有 pump_amm 数据，应回落到内盘末价且不报错
-  const outList = await manager.queryList({
+  // 外盘以 AMM 成交为准：只有内盘毕业记录时返回空，有 AMM 记录后才命中。
+  const outParams = {
     mode: "out",
     mcpMin: 0,
     mcpMax: 1e9,
@@ -277,13 +277,25 @@ async function main() {
     sortField: "createAt",
     sortOrder: "asc",
     amm: null,
+  };
+  assert.deepStrictEqual((await manager.queryList(outParams)).list, [], "无 AMM 成交时不回退到内盘末价");
+  const graduated = docs.find((doc) => doc.graduatedAt && doc.quoteKind === "sol");
+  assert.ok(graduated, "缓存样本需要至少一个 SOL 计价的已毕业 token");
+  docs.push({
+    exchange: "pump_amm",
+    token: graduated.token,
+    quoteKind: "sol",
+    quoteMint: graduated.quoteMint,
+    mcapQuote: 123,
+    priceQuote: 123 / graduated.supply,
+    lastAt: Math.max(graduated.lastAt + 1, slotTs + 60 * 60 * 1000 - 1),
   });
-  assert.ok(outList.list.length > 0, "外盘窗口内应至少有已毕业 token");
-  assert.ok(
-    outList.list.every((item) => item.amm === "pumpfunamm"),
-    "外盘 amm 字段应为 pumpfunamm",
-  );
-  console.log(`✓ 外盘分支可用：${outList.list.length} 个已毕业 token`);
+  const outList = await manager.queryList(outParams);
+  assert.strictEqual(outList.list.length, 1, "有 AMM 成交的已毕业 token 应命中");
+  assert.strictEqual(outList.list[0].token, graduated.token);
+  assert.strictEqual(outList.list[0].amm, "pumpfunamm");
+  assert.strictEqual(outList.list[0].mkt_cap, 123 * 200, "外盘市值使用 AMM 数据");
+  console.log("✓ 外盘分支：仅有内盘毕业时返回空，补入 AMM 成交后使用 AMM 市值");
 
   console.log("\n集成检查通过 ✅");
 }

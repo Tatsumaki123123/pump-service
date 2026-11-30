@@ -4,7 +4,7 @@
 
 第一阶段提供一批可维护的旧执行地址。可以预生成地址、查看/筛选/排序、批量删除未使用地址；`generateWallets` 可选择使用这批地址。旧地址被分配到执行批次后标记为使用中，boss 成功回收后标记为已结束。已结束地址不再分配给新批次，但当前批次仍可按零余额补款规则重新启用。
 
-本阶段不做逐笔交易历史、自动挑选策略、钱包余额看板、地址导入、后台管理页面或链上历史索引。现有不传 `isOld` 或 `isOld=false` 的新建钱包行为保持不变。
+本文聚焦公共预生成地址池。不传 `walletSource` 或传 `"new"` 时，继续走默认的新建钱包流程。
 
 ## 2. 当前代码约束
 
@@ -106,14 +106,14 @@
 扩展 `POST /v1/execute/generateWallets`：
 
 ```json
-{ "line": 1, "isOld": true }
+{ "line": 1, "walletSource": "addressPool" }
 ```
 
-`isOld` 缺省或为 `false` 时，完全沿用现有新建钱包流程。`isOld=true` 时从地址维护表中选择 `unused` 地址，数量必须等于 `walletConfig.length`，按 `walletConfig` 下标建立关联，并按每项 `transferAmount` 向地址转 SOL；全部分配成功后状态改为 `in_use`。
+`walletSource: "addressPool"` 从地址维护表中选择 `unused` 地址，数量必须等于 `walletConfig.length`，按 `walletConfig` 下标建立关联，并按每项 `transferAmount` 向地址转 SOL；全部分配成功后状态改为 `in_use`。另外两种来源为 `new`（默认）和 `lineHistory`（同线路历史复用）。
 
 如果当前批次已经生成钱包（`walletsExist=true`），则沿用原来的补款规则：读取当前批次活动钱包，跳过余额大于 0 的钱包，只给余额为 0 的钱包转入对应 `transferAmount`。全部钱包都有余额时返回 `no wallet to transfer`。补款确认成功后，仅将本次补款且关联当前 `eid` 的维护地址恢复为 `in_use`，更新 `useTime` 并清除 `endTime`；本次跳过的钱包状态不变。不新建地址或重新分配地址。
 
-本阶段不接受客户端传入私钥或自定义地址数组，新批次也不选取 `ended` 地址。
+接口不接受客户端传入私钥或自定义地址数组；`addressPool` 不会为新批次选取 `ended` 地址。
 
 ## 5. 旧地址生成流程
 
@@ -137,7 +137,7 @@ endTime = now
 
 只有全部旧地址都成功回收后才整体结束。任一钱包转账失败或结果未知，旧地址继续保持 `in_use`，以免被误当成可用地址。回收重试应能识别已成功的地址，避免重复发送或重复改状态。
 
-新建模式钱包没有维护表关联，不受状态更新影响。旧地址变为 `ended` 后，默认列表和新批次地址选择都不再返回它；显式按 `status=ended` 查询仍可查阅。当前批次通过 `isOld=true` 对零余额地址重新补款成功后，该地址恢复 `in_use` 并重新出现在默认列表。
+新建模式钱包没有维护表关联，不受状态更新影响。地址变为 `ended` 后，默认列表和 `addressPool` 的新批次选择都不再返回它；显式按 `status=ended` 查询仍可查阅。当前批次对零余额地址重新补款成功后，该地址恢复 `in_use` 并重新出现在默认列表。
 
 ## 7. 安全与并发要求
 
@@ -152,26 +152,26 @@ endTime = now
 
 - 不迁移已有 `ExecuteWallet` 到地址维护表；维护表仅管理新预生成的旧地址。
 - 新增字段为可选，已有执行钱包读取逻辑兼容无 `walletAddressId` 的记录。
-- `generateWallets` 不传 `isOld` 与 `isOld=false` 保持旧行为；自动任务调用也继续走新钱包逻辑。
-- 旧地址只分配给一个批次；同一批次可以重新补款启用，结束后保留维护记录，不物理删除。
+- `generateWallets` 不传 `walletSource` 时默认为 `new`；自动任务继续走默认逻辑。客户端须移除 `isOld` 和 `reuseLineWallets`，旧字段存在即拒绝请求。
+- 公共地址池不会将已结束的地址分配给其他批次；同一批次可以重新补款启用，结束后保留维护记录，不物理删除。同线路历史复用是独立来源。
 
 ## 9. 验收标准
 
 - 传 `num=N` 成功创建 N 条 `unused` 地址记录，响应不含私钥。
 - 列表默认创建时间倒序，能按三种状态筛选；默认结果不包含 `ended`；显式查询 `ended` 可见。
 - 批量删除可删除未使用地址，遇到 `in_use`/`ended` 时拒绝该地址并返回原因。
-- `isOld` 缺省/false 时现有新建和充值行为不变。
-- `isOld=true` 时严格按 `walletConfig` 数量分配未使用地址，数量不足时不发生转账。
+- `walletSource` 缺省或为 `new` 时，现有新建和补款行为不变。
+- `walletSource: "addressPool"` 时，严格按 `walletConfig` 数量分配未使用地址，数量不足时不发生转账。
 - 分配后维护记录为 `in_use`，`ExecuteWallet` 与地址维护记录关联，买卖服务仍按正确配置下标读取钱包。
 - boss 回收全部成功后关联旧地址变为 `ended`；部分失败或结果未知时不结束。
-- 当前批次已生成时，`isOld=true` 只给零余额钱包补款；全部有余额时报 `no wallet to transfer`。成功补款的关联地址从 `ended` 恢复 `in_use`，清除 `endTime`；跳过的钱包不改状态。
+- 当前批次已生成时，任一来源都只走现有补款流程；没有可补款钱包时报 `no wallet to transfer`。成功补款的关联地址从 `ended` 恢复 `in_use`，清除 `endTime`；跳过的钱包不改状态。
 - 并发调用不会把同一旧地址分配给两个 `eid`，重复请求不会重复打款。
 
 ## 10. 实施顺序
 
 1. 新增 `ExecuteWalletAddress` 模型、索引及 `ExecuteWallet.walletAddressId`。
 2. 新增生成、列表、批量删除 controller/service 接口。
-3. 改造 `generateWallets(line, isOld)`，实现原子认领、批次关联和配置金额转账。
+3. 改造 `generateWallets(line, walletSource)`，实现原子认领、批次关联和配置金额转账。
 4. 改造 `recycleSol`，仅在完整成功后将关联地址置为 `ended`。
 5. 检查 `getWallets`、余额查询、买卖、替换钱包及回收路径对可选关联字段的兼容。
 6. 验证默认旧行为、旧地址数量不足、并发分配、转账失败/未知、部分回收和重复请求。
