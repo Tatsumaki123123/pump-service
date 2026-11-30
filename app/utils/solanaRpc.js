@@ -1,5 +1,21 @@
 "use strict";
 
+const { createHash } = require("node:crypto");
+const { PublicKey } = require("@solana/web3.js");
+const bs58 = require("bs58");
+const pump = require("../libs/pumpfun/IDL/pump-fun.json");
+const pumpAmm = require("../libs/pumpfun/IDL/pumpswap.json");
+const { RAYDIUM_CPMM_PROGRAM_ID, RAYDIUM_LAUNCHPAD_PROGRAM_ID } = require("../constants/raydium");
+
+const discriminator = (name) => createHash("sha256").update(`global:${name}`).digest().subarray(0, 8).toString("hex");
+const swapProgram = (position, names) => ({ position, tags: new Set(names.map(discriminator)) });
+const SWAP_PROGRAMS = new Map([
+  [pump.address, swapProgram(6, ["buy", "sell", "buy_exact_sol_in"])],
+  [pumpAmm.address, swapProgram(1, ["buy", "sell", "buy_exact_quote_in"])],
+  [RAYDIUM_CPMM_PROGRAM_ID.toBase58(), swapProgram(0, ["swap_base_input", "swap_base_output"])],
+  [RAYDIUM_LAUNCHPAD_PROGRAM_ID.toBase58(), swapProgram(0, ["buy_exact_in", "buy_exact_out", "sell_exact_in", "sell_exact_out"])],
+]);
+
 /**
  * The current RPC can return transaction version 1, while the 1.x web3.js
  * response schema only accepts `legacy` and version 0. Use the connection's
@@ -63,7 +79,79 @@ async function getTransaction(connection, signature, config = {}) {
   return assertRpcResponse(response, "getTransaction");
 }
 
+function isConfirmedSwap(transaction, address) {
+  if (transaction?.meta?.err !== null) return false;
+  const message = transaction.transaction?.message;
+  if (!message?.accountKeys?.some((key) => key.signer === true && key.pubkey?.toString() === address)) {
+    return false;
+  }
+  const instructions = [
+    ...(message.instructions || []),
+    ...(transaction.meta.innerInstructions || []).flatMap(({ instructions }) => instructions || []),
+  ];
+  return instructions.some((ix) => {
+    const program = SWAP_PROGRAMS.get(ix.programId?.toString());
+    if (!program || ix.accounts?.[program.position]?.toString() !== address || !ix.data) return false;
+    try {
+      const tag = Buffer.from(bs58.decode(ix.data).subarray(0, 8)).toString("hex");
+      return program.tags.has(tag);
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function findLatestTrade({ connection, rpc, address, start, end, maxPages = 10, signatureCommitment = "finalized" }) {
+  const key = new PublicKey(address);
+  const after = Math.floor(start.getTime() / 1000);
+  const beforeTime = end ? Math.floor(end.getTime() / 1000) : Infinity;
+  const pageSize = 20;
+  const batchSize = 8;
+  let before;
+  for (let page = 0; page < maxPages; page++) {
+    const signatures = await rpc(() => connection.getSignaturesForAddress(key, {
+      limit: pageSize,
+      ...(before ? { before } : {}),
+    }, signatureCommitment));
+    const eligible = [];
+    let reachedStart = false;
+    for (const item of signatures) {
+      if (Number.isFinite(item.blockTime) && item.blockTime < after) {
+        reachedStart = true;
+        break;
+      }
+      if (!item.err && (!Number.isFinite(item.blockTime) || item.blockTime <= beforeTime)) eligible.push(item);
+    }
+    for (let i = 0; i < eligible.length; i += batchSize) {
+      const items = eligible.slice(i, i + batchSize);
+      const transactions = await rpc(() => getParsedTransactions(connection, items.map((item) => item.signature), {
+        commitment: signatureCommitment, maxSupportedTransactionVersion: 1,
+      }));
+      const bySignature = new Map(transactions.filter(Boolean).map((tx) => [tx.transaction?.signatures?.[0], tx]));
+      for (const item of items) {
+        const transaction = bySignature.get(item.signature);
+        if (!transaction?.meta) return { status: "incomplete" };
+        if (!isConfirmedSwap(transaction, address)) continue;
+        if (signatureCommitment === "confirmed" && item.confirmationStatus !== "finalized") {
+          return { status: "incomplete" };
+        }
+        const blockTime = transaction.blockTime ?? item.blockTime;
+        if (!Number.isFinite(blockTime)) return { status: "incomplete" };
+        if (blockTime < after || blockTime > beforeTime) continue;
+        return { status: "found", lastTradeAt: new Date(blockTime * 1000), lastTradeSignature: item.signature };
+      }
+    }
+    if (reachedStart || signatures.length < pageSize) return { status: "not_found" };
+    const next = signatures.at(-1)?.signature;
+    if (!next || next === before) return { status: "incomplete" };
+    before = next;
+  }
+  return { status: "incomplete" };
+}
+
 module.exports = {
+  findLatestTrade,
   getParsedTransactions,
   getTransaction,
+  isConfirmedSwap,
 };

@@ -191,7 +191,7 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 
 - `new`：按 `walletConfig` 生成并写入同样数量的 `ExecuteWallet`，现有 `keypair.json` 导出行为不变。
 - `addressPool`：从公共预生成地址池领取足量的 `unused` 地址。
-- `lineHistory`：从所有线路的历史记录中，按旧批次优先选取已回收、有交易记录且未复用过的钱包；默认要求至少 5 天前回收。仅此模式可传 `reuseBeforeDays`、带时区的 `reuseBeforeTime` 或独占上界 `reuseBeforeEid`，三选一。符合条件的地址不足时直接报错，不切换来源。领取时保留原批次历史，并将钱包及关联的地址池记录绑定到目标批次。
+- `lineHistory`：从所有线路跨线路复用，旧批次优先。钱包必须确认回收、余额符合要求且未复用过；默认要求最后一次已核验的成功买卖距今至少 5 天，回收本身不用等 5 天。`reuseBeforeDays` 按 `lastTradeAt` 计算，带时区的 `reuseBeforeTime` 要求 `lastTradeAt` 严格早于指定时刻，`reuseBeforeEid` 则用 `eid` 的独占上界替代时间门槛；三选一，所有模式仍须有买卖时间和签名。缺少交易证据需先回填，不能用回收时间或 `hasTransaction` 代替。地址不足直接报错，不切换来源。领取时保留原批次历史，并将钱包及关联地址池记录绑定到目标批次。
 - 从 boss 向本批次选定的钱包转入对应的 `transferAmount`。
 
 **批次已有钱包：**
@@ -200,7 +200,9 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 - 只挑选链上余额为 0 的钱包，并按数组下标取对应 `walletConfig[index].transferAmount` 进行补款。
 - 没有可补款的钱包时抛出 `no wallet to transfer`。
 
-转账完成后，更新当前 `ExecuteData.walletsExist=true`。后续 `getWallets(line)` 默认只返回当前 `eid` 且 `isActive=true` 的钱包；`getWallets(line, true)` 会返回当前批次的全部钱包，结束回收时使用后者。
+转账完成后，更新当前 `ExecuteData.walletsExist=true`。后续 `getWallets(line)` 默认只返回当前 `eid` 且 `isActive=true` 的钱包，结束回收时使用该查询；`getWallets(line, true)` 可查询当前批次的全部钱包。
+
+回收成功后，系统尝试核验并记录本批次最后一次已最终确认的买卖。RPC 超时、结果缺失或最新买卖尚未最终确认时，仍记录回收，但钱包暂不可复用。可执行 `node scripts/backfill-execute-wallets.js --config prod --diagnose-reuse` 只读查看交易证据和达标历史的数量。旧记录缺少交易时间时，先用 `node scripts/backfill-execute-wallets.js --config prod --limit 100` 试跑；回填不会补建缺失的历史记录。
 
 ### 3.4 获取待选代币：`executeToken.getTokenList`
 

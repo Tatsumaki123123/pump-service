@@ -8,6 +8,64 @@ const bs58 = require("bs58");
 const { Keypair } = require("@solana/web3.js");
 const ExecuteSwap = require("../../../app/service/executeSwap");
 const ExecuteSwapController = require("../../../app/controller/executeSwap");
+const { connection } = require("../../../app/constants");
+
+describe("executeSwap wallet recycle trade evidence", () => {
+  it("saves verified evidence in both records and still recycles if the evidence is unavailable", async () => {
+    const originals = { getTokenAccountsByOwner: connection.getTokenAccountsByOwner, getBalance: connection.getBalance, getLatestBlockhash: connection.getLatestBlockhash };
+    connection.getTokenAccountsByOwner = async () => ({ value: [] });
+    connection.getBalance = async () => 0;
+    connection.getLatestBlockhash = async () => ({ blockhash: "not-used", lastValidBlockHeight: 0 });
+    try {
+      const keypair = Keypair.generate();
+      const wallet = { address: keypair.publicKey.toBase58(), keypair };
+      const createTime = new Date(Date.now() - 10 * 86400000);
+      const evidence = { lastTradeAt: new Date(Date.now() - 7 * 86400000), lastTradeSignature: "verified" };
+      for (const trade of [evidence, null]) {
+        let historyUpdate;
+        let walletUpdate;
+        const service = Object.create(ExecuteSwap.prototype);
+        service.ctx = { model: {
+          ExecuteWallet: {
+            findOne: () => ({ read: () => ({ lean: async () => ({ _id: "wallet", wid: 1, createTime, walletAddressId: "pool" }) }) }),
+            updateOne: async (filter, update) => { walletUpdate = update; return { matchedCount: 1 }; },
+          },
+          ExecuteWalletAddress: { findOneAndUpdate: () => ({ lean: async () => ({ _id: "pool" }) }) },
+          ExecuteWalletHistory: { findOneAndUpdate: (filter, update) => {
+            historyUpdate = update;
+            return { lean: async () => ({ _id: "history" }) };
+          } },
+        } };
+        service.getWallets = async () => [wallet];
+        service.getExecuteData = async () => ({ eid: 10, bossAddress: Keypair.generate().publicKey.toBase58() });
+        service.isExecuteWalletEmpty = async () => true;
+        service.getRecycleTradeEvidence = async (selectedWallet, start, end) => {
+          assert.equal(selectedWallet, wallet);
+          assert.equal(start, createTime);
+          assert.ok(end >= evidence.lastTradeAt);
+          return trade;
+        };
+        assert.equal(await service.recycleSolUnderLock(1, false, async () => {}), true);
+        assert.equal(walletUpdate.$set.isActive, false);
+        assert.equal(historyUpdate.$set.active, false);
+        assert.ok(historyUpdate.$set.recycledAt > evidence.lastTradeAt);
+        for (const update of [walletUpdate, historyUpdate]) {
+          if (trade) {
+            assert.equal(update.$set.hasTransaction, true);
+            assert.equal(update.$set.lastTradeAt, trade.lastTradeAt);
+            assert.equal(update.$set.lastTradeSignature, trade.lastTradeSignature);
+            assert.equal(update.$unset, undefined);
+          } else {
+            assert.equal(update.$set.lastTradeAt, undefined);
+            assert.deepEqual(update.$unset, { lastTradeAt: 1, lastTradeSignature: 1 });
+          }
+        }
+      }
+    } finally {
+      Object.assign(connection, originals);
+    }
+  });
+});
 
 describe("executeSwap wallet source selection", () => {
   function mockController(body) {
@@ -117,6 +175,11 @@ describe("executeSwap wallet source selection", () => {
 });
 
 describe("executeSwap historical wallet reuse", () => {
+  const oldTrade = {
+    lastTradeAt: new Date(Date.now() - 7 * 86400000),
+    lastTradeSignature: "verified-signature",
+  };
+
   function historyCursor(rows, { onRead = () => {}, onClose = () => {} } = {}) {
     return () => ({
       cursor: ({ batchSize }) => {
@@ -129,10 +192,10 @@ describe("executeSwap historical wallet reuse", () => {
       },
     });
   }
-  it("moves a recycled address to another line without rewriting the source history", async () => {
+  it("moves a wallet recycled today to another line if its last successful swap was old enough", async () => {
     const keypair = Keypair.generate();
     const boss = Keypair.generate();
-    const recycledAt = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const recycledAt = new Date();
     const createTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
     const history = {
       _id: "history-id",
@@ -147,6 +210,7 @@ describe("executeSwap historical wallet reuse", () => {
       reuseCount: 0,
       createTime,
       recycledAt,
+      ...oldTrade,
       walletAddressId: "pool-id",
     };
     const updates = [];
@@ -231,8 +295,15 @@ describe("executeSwap historical wallet reuse", () => {
       { reuseCount: { $lt: 1 } },
       { reuseCount: { $exists: false } },
     ]);
-    assert.equal(historyQuery.recycledAt.$lte instanceof Date, true);
-    assert.equal(historyQuery.recycledAt.$lte <= new Date(Date.now() - 5 * 24 * 60 * 60 * 1000), true);
+    assert.deepEqual(historyQuery.recycledAt, { $type: "date" });
+    assert.deepEqual(historyQuery.lastTradeSignature, { $type: "string", $gt: "" });
+    assert.deepEqual(historyQuery.$expr, { $lte: ["$lastTradeAt", "$recycledAt"] });
+    assert.ok(historyQuery.lastTradeAt.$lte >= history.lastTradeAt);
+    assert.ok(historyQuery.lastTradeAt.$lte <= new Date(Date.now() - 5 * 86400000));
+    assert.ok(history.recycledAt > historyQuery.lastTradeAt.$lte);
+    const historyClaim = updates.find(({ filter }) => filter._id === history._id);
+    assert.equal(historyClaim.filter.lastTradeAt, history.lastTradeAt);
+    assert.equal(historyClaim.filter.lastTradeSignature, history.lastTradeSignature);
     assert.equal(result, true);
     assert.equal(funded[0].eid, 20);
     assert.deepEqual(funded[2], [{ address: history.address, wid: 1 }]);
@@ -265,7 +336,8 @@ describe("executeSwap historical wallet reuse", () => {
       wid: 3,
       active: false,
       createTime: new Date("2026-11-20T12:00:00.000Z"),
-      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      recycledAt: new Date(Date.now() - 6 * 86400000),
+      ...oldTrade,
       walletAddressId: "pool-id",
     };
     const historyUpdates = [];
@@ -325,11 +397,11 @@ describe("executeSwap historical wallet reuse", () => {
     assert.equal(walletUpdates[1].filter.eid, 20);
     assert.equal(walletUpdates[1].update.$set.eid, history.eid);
     assert.equal(walletUpdates[1].update.$set.isActive, false);
+    assert.equal(walletUpdates[1].update.$set.lastTradeAt, oldTrade.lastTradeAt);
+    assert.equal(walletUpdates[1].update.$set.lastTradeSignature, oldTrade.lastTradeSignature);
     assert.deepEqual(walletUpdates[1].update.$unset, {
       reusedFromEid: 1,
       reusedFromWid: 1,
-      lastTradeAt: 1,
-      lastTradeSignature: 1,
     });
     assert.equal(historyUpdates.length, 2);
     assert.deepEqual(historyUpdates[1].update.$unset, {
@@ -348,7 +420,8 @@ describe("executeSwap historical wallet reuse", () => {
       line: 3,
       eid: 10,
       wid: 1,
-      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      recycledAt: new Date(Date.now() - 6 * 86400000),
+      ...oldTrade,
     };
     let claim;
     let arrivals = 0;
@@ -423,10 +496,11 @@ describe("executeSwap historical wallet reuse", () => {
       ),
       /Not enough recycled wallets/,
     );
-    assert.equal(historyQuery.recycledAt.$lt, cutoff);
+    assert.equal(historyQuery.lastTradeAt.$lt, cutoff);
+    assert.deepEqual(historyQuery.recycledAt, { $type: "date" });
   });
 
-  it("accepts a custom recycling-age cutoff", async () => {
+  it("accepts a custom last-swap age cutoff", async () => {
     const keypair = Keypair.generate();
     const history = {
       _id: "old-history",
@@ -438,7 +512,8 @@ describe("executeSwap historical wallet reuse", () => {
       wid: 1,
       active: false,
       createTime: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
-      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      recycledAt: new Date(Date.now() - 6 * 86400000),
+      ...oldTrade,
     };
     let historyQuery;
     const service = Object.create(ExecuteSwap.prototype);
@@ -468,7 +543,8 @@ describe("executeSwap historical wallet reuse", () => {
       /Not enough recycled wallets/,
     );
     assert.equal(historyQuery.recycledAt.$type, "date");
-    assert.equal(historyQuery.recycledAt.$lte <= new Date(Date.now() - 2 * 24 * 60 * 60 * 1000), true);
+    assert.deepEqual(historyQuery.recycledAt, { $type: "date" });
+    assert.ok(historyQuery.lastTradeAt.$lte <= new Date(Date.now() - 2 * 86400000));
   });
 
   it("supports an exclusive EID cutoff for selecting older batches", async () => {
@@ -500,7 +576,8 @@ describe("executeSwap historical wallet reuse", () => {
       /Not enough recycled wallets/,
     );
     assert.deepEqual(historyQuery.eid, { $lt: 17 });
-    assert.equal(historyQuery.recycledAt.$lte, undefined);
+    assert.deepEqual(historyQuery.recycledAt, { $type: "date" });
+    assert.deepEqual(historyQuery.lastTradeAt, { $type: "date" });
   });
 
   it("conditionally rejects a wallet already reused once", async () => {
@@ -517,7 +594,8 @@ describe("executeSwap historical wallet reuse", () => {
       hasTransaction: true,
       reuseCount: 1,
       createTime: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
-      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      recycledAt: new Date(Date.now() - 6 * 86400000),
+      ...oldTrade,
     };
     let claimFilter;
     const service = Object.create(ExecuteSwap.prototype);
@@ -669,14 +747,40 @@ describe("executeSwap historical wallet reuse", () => {
     assert.equal(new Date(cutoff).toISOString(), cutoff);
     assert.deepEqual(counts, {
       targetLine: 1, targetEid: "20", need: 1, found: 0, historyMatched: 0,
-      missingWalletReferenceOrKey: 0, bossAddress: 0, duplicateAddress: 0, canonicalMismatch: 0, poolMismatch: 0, nonEmpty: 0,
+      invalidTradeEvidence: 0, missingWalletReferenceOrKey: 0, bossAddress: 0, duplicateAddress: 0, canonicalMismatch: 0, poolMismatch: 0, nonEmpty: 0,
     });
+  });
+
+  it("rejects missing, recent, or post-recycle swaps without checking balances or claiming", async () => {
+    const address = Keypair.generate().publicKey.toBase58();
+    const now = new Date();
+    const base = { address, sourceExecuteWalletId: "wallet", privateKey: "not-used", recycledAt: now, ...oldTrade };
+    const rows = [
+      { ...base, lastTradeAt: undefined },
+      { ...base, lastTradeSignature: undefined },
+      { ...base, lastTradeAt: new Date(now.getTime() - 86400000) },
+      { ...base, recycledAt: new Date(now.getTime() - 8 * 86400000) },
+    ];
+    const warnings = [];
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      logger: { warn: (line) => warnings.push(line) },
+      model: {
+        ExecuteWalletHistory: { find: () => ({ sort: () => ({ read: () => ({ lean: historyCursor(rows) }) }) }) },
+        ExecuteWallet: { exists: () => assert.fail("invalid transaction evidence must not reach wallet lookup") },
+      },
+    };
+    await assert.rejects(
+      () => service.generateWalletsFromLineHistory({ line: 1, eid: 20 }, Keypair.generate(), [0.5], async () => {}),
+      /last successful swap at least 5 days ago.*need 1, found 0/,
+    );
+    assert.equal(JSON.parse(warnings[0].slice("[wallet-reuse] ".length)).invalidTradeEvidence, 4);
   });
 
   it("reports why preselected histories fail subsequent reuse checks without claiming or funding", async () => {
     const boss = Keypair.generate();
     function row(id, keypair = Keypair.generate()) {
-      return { _id: id, sourceExecuteWalletId: id, address: keypair.publicKey.toBase58(), privateKey: bs58.encode(keypair.secretKey), eid: 10, wid: id, line: 1 };
+      return { _id: id, sourceExecuteWalletId: id, address: keypair.publicKey.toBase58(), privateKey: bs58.encode(keypair.secretKey), eid: 10, wid: id, line: 1, recycledAt: new Date(), ...oldTrade };
     }
     const selected = row(6);
     const rows = [
@@ -701,7 +805,7 @@ describe("executeSwap historical wallet reuse", () => {
     );
     assert.deepEqual(JSON.parse(warnings[0].slice("[wallet-reuse] ".length)), {
       targetLine: 10001, targetEid: "20", beforeEid: 15, need: 2, found: 1, historyMatched: 7,
-      missingWalletReferenceOrKey: 1, bossAddress: 1, duplicateAddress: 1, canonicalMismatch: 1, poolMismatch: 1, nonEmpty: 1,
+      invalidTradeEvidence: 0, missingWalletReferenceOrKey: 1, bossAddress: 1, duplicateAddress: 1, canonicalMismatch: 1, poolMismatch: 1, nonEmpty: 1,
     });
     for (const { address, privateKey } of rows) {
       assert.equal(warnings[0].includes(address), false);

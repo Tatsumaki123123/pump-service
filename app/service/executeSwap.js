@@ -41,6 +41,7 @@ const {
 } = require("@solana/spl-token");
 const { sleep, retryAsync } = require("../utils/utils");
 const { getRaydiumCpmmPoolId } = require("../utils/raydium");
+const { findLatestTrade } = require("../utils/solanaRpc");
 
 // 内盘「有没有非 WSOL 池」需要扫一次链上 getProgramAccounts，不算便宜。
 // 同一个 token 反复 checkToken 时复用结果，避免重复扫链。
@@ -632,6 +633,9 @@ class ExecuteSwap extends Service {
     const historyFilter = {
       active: false,
       recycledAt: { $type: "date" },
+      lastTradeAt: { $type: "date" },
+      lastTradeSignature: { $type: "string", $gt: "" },
+      $expr: { $lte: ["$lastTradeAt", "$recycledAt"] },
       reusedByEid: { $exists: false },
     };
     const reuseBeforeDays = reuseOptions.reuseBeforeTime != null || reuseOptions.reuseBeforeEid != null
@@ -639,14 +643,15 @@ class ExecuteSwap extends Service {
       : (reuseOptions.reuseBeforeDays ?? DEFAULT_WALLET_REUSE_BEFORE_DAYS);
     if (reuseBeforeDays != null) {
       const cutoffDate = new Date(Date.now() - reuseBeforeDays * 24 * 60 * 60 * 1000);
-      historyFilter.recycledAt = { $type: "date", $lte: cutoffDate };
+      historyFilter.lastTradeAt.$lte = cutoffDate;
     }
     if (reuseOptions.reuseBeforeTime != null) {
-      historyFilter.recycledAt = { $type: "date", $lt: reuseOptions.reuseBeforeTime };
+      historyFilter.lastTradeAt.$lt = reuseOptions.reuseBeforeTime;
     }
     if (reuseOptions.reuseBeforeEid != null) {
       historyFilter.eid = { $lt: reuseOptions.reuseBeforeEid };
     }
+    const { $lte: inclusiveTradeCutoff, $lt: exclusiveTradeCutoff } = historyFilter.lastTradeAt;
     const unusedReuseCount = [
       { reuseCount: { $lt: 1 } },
       { reuseCount: { $exists: false } },
@@ -676,11 +681,20 @@ class ExecuteSwap extends Service {
     const candidates = [];
     const selectedAddresses = new Set();
     const bossAddress = boss.publicKey.toBase58();
-    const counts = { historyMatched: 0, missingWalletReferenceOrKey: 0, bossAddress: 0, duplicateAddress: 0, canonicalMismatch: 0, poolMismatch: 0, nonEmpty: 0 };
+    const counts = { historyMatched: 0, invalidTradeEvidence: 0, missingWalletReferenceOrKey: 0, bossAddress: 0, duplicateAddress: 0, canonicalMismatch: 0, poolMismatch: 0, nonEmpty: 0 };
     try {
       for (let history = await histories.next(); history; history = await histories.next()) {
         await assertLock();
         counts.historyMatched++;
+        const { lastTradeAt, lastTradeSignature, recycledAt } = history;
+        if (!(lastTradeAt instanceof Date) || !(recycledAt instanceof Date) ||
+            !Number.isFinite(lastTradeAt.getTime()) || !Number.isFinite(recycledAt.getTime()) ||
+            lastTradeAt > recycledAt || (inclusiveTradeCutoff && lastTradeAt > inclusiveTradeCutoff) ||
+            (exclusiveTradeCutoff && lastTradeAt >= exclusiveTradeCutoff) ||
+            typeof lastTradeSignature !== "string" || !lastTradeSignature) {
+          counts.invalidTradeEvidence++;
+          continue;
+        }
         if (!history.sourceExecuteWalletId || !history.privateKey) {
           counts.missingWalletReferenceOrKey++;
           continue;
@@ -721,12 +735,12 @@ class ExecuteSwap extends Service {
       const cutoffDescription = reuseOptions.reuseBeforeEid != null
         ? `eid < ${reuseOptions.reuseBeforeEid}`
         : reuseOptions.reuseBeforeTime != null
-          ? `recycled before ${reuseOptions.reuseBeforeTime.toISOString()}`
-          : `recycled at least ${reuseOptions.reuseBeforeDays ?? DEFAULT_WALLET_REUSE_BEFORE_DAYS} days ago`;
+          ? `last successful swap before ${reuseOptions.reuseBeforeTime.toISOString()}`
+          : `last successful swap at least ${reuseBeforeDays} days ago`;
       this.ctx.logger?.warn("[wallet-reuse] " + JSON.stringify({
         targetLine: line,
         targetEid: String(eid),
-        cutoff: (historyFilter.recycledAt.$lte ?? historyFilter.recycledAt.$lt)?.toISOString(),
+        cutoff: (inclusiveTradeCutoff ?? exclusiveTradeCutoff)?.toISOString(),
         beforeEid: reuseOptions.reuseBeforeEid,
         need: amounts.length,
         found: candidates.length,
@@ -828,6 +842,8 @@ class ExecuteSwap extends Service {
             active: false,
             hasTransaction: true,
             recycledAt: history.recycledAt,
+            lastTradeAt: history.lastTradeAt,
+            lastTradeSignature: history.lastTradeSignature,
             reusedByEid: { $exists: false },
             $or: unusedReuseCount,
           },
@@ -1010,6 +1026,32 @@ class ExecuteSwap extends Service {
     );
   }
 
+  async getRecycleTradeEvidence(wallet, start, end) {
+    try {
+      const signal = AbortSignal.timeout(3000);
+      const tradeConnection = new Connection(connection.rpcEndpoint, {
+        commitment: "confirmed",
+        disableRetryOnRateLimit: true,
+        fetch: (url, options) => fetch(url, { ...options, signal }),
+      });
+      const trade = await findLatestTrade({
+        connection: tradeConnection,
+        rpc: (request) => request(),
+        address: wallet.address,
+        start,
+        end,
+        signatureCommitment: "confirmed",
+        maxPages: 2,
+      });
+      if (trade.status === "found") {
+        return { lastTradeAt: trade.lastTradeAt, lastTradeSignature: trade.lastTradeSignature };
+      }
+    } catch {
+      // A missing RPC result must not prevent recovery of funds or be treated as a confirmed swap.
+    }
+    return null;
+  }
+
   async recycleSolUnderLock(line, force, assertLock) {
     console.log(chalk.green("Ended：recycle"));
     const { ctx } = this;
@@ -1044,6 +1086,14 @@ class ExecuteSwap extends Service {
       }).read("primary").lean();
       if (!currentWallet) throw new Error(`Wallet ${wallet.address} disappeared during recycle`);
       const now = new Date();
+      const createTime = currentWallet.createTime || (!currentWallet.reusedFromEid && currentWallet._id.getTimestamp());
+      const trade = createTime instanceof Date && Number.isFinite(createTime.getTime()) && createTime <= now
+        ? await this.getRecycleTradeEvidence(wallet, createTime, now)
+        : null;
+      // Old evidence may be from before a more recent swap. On a partial RPC result,
+      // leave the wallet ineligible until the backfill can verify the latest swap.
+      const tradeUpdate = trade ? {} : { $unset: { lastTradeAt: 1, lastTradeSignature: 1 } };
+      await assertLock();
 
       const historyKey = {
         sourceExecuteWalletId: currentWallet._id,
@@ -1073,21 +1123,21 @@ class ExecuteSwap extends Service {
             address: wallet.address,
             privateKey: bs58.encode(wallet.keypair.secretKey),
             active: false,
-            hasTransaction: Boolean(currentWallet.hasTransaction),
+            hasTransaction: Boolean(trade || currentWallet.hasTransaction),
             reuseCount: Number(currentWallet.reuseCount || 0),
             createTime: currentWallet.createTime || currentWallet._id.getTimestamp(),
-            ...(currentWallet.lastTradeAt ? { lastTradeAt: currentWallet.lastTradeAt } : {}),
-            ...(currentWallet.lastTradeSignature ? { lastTradeSignature: currentWallet.lastTradeSignature } : {}),
+            ...trade,
             recycledAt: now,
             walletAddressId: poolRecord._id,
           },
+          ...tradeUpdate,
         },
         { new: true, upsert: true, writeConcern: { w: 1, j: true } },
       ).lean();
       await assertLock();
       const result = await ctx.model.ExecuteWallet.updateOne(
         { _id: currentWallet._id, eid: executeData.eid },
-        { $set: { isActive: false } },
+        { $set: { isActive: false, ...(trade && { hasTransaction: true, ...trade }) }, ...tradeUpdate },
         { writeConcern: { w: 1, j: true } },
       );
       if (result.matchedCount !== 1) {

@@ -2,10 +2,10 @@
 
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { mongo: { ObjectId } } = require("mongoose");
+const { mongo: { Long, ObjectId } } = require("mongoose");
 const { Keypair } = require("@solana/web3.js");
 const bs58 = require("bs58");
-const { backfill, diagnoseReuse, findLatestTrade, isConfirmedSwap } = require("../../../scripts/backfill-execute-wallets");
+const { auditLegacyPool, backfill, diagnoseReuse, findLatestTrade, isConfirmedSwap } = require("../../../scripts/backfill-execute-wallets");
 const pump = require("../../../app/libs/pumpfun/IDL/pump-fun.json");
 
 const now = new Date("2026-11-30T02:00:00Z");
@@ -70,15 +70,23 @@ function mockCollections(walletRows, historyRows = [], poolRows = []) {
 describe("execute wallet reuse diagnostics", () => {
   it("counts the progressively eligible cross-line histories and old ended pool rows without fetching wallet records", async () => {
     const inactive = { active: false };
-    const oldEnough = { ...inactive, recycledAt: { $type: "date", $lte: at(5) } };
-    const traded = { ...oldEnough, hasTransaction: true };
-    const unclaimed = { ...traded, reusedByEid: { $exists: false } };
+    const withDate = { ...inactive, recycledAt: { $type: "date" } };
+    const traded = { ...withDate, hasTransaction: true };
+    const withTradeEvidence = {
+      ...traded,
+      lastTradeAt: { $type: "date" },
+      lastTradeSignature: { $type: "string", $gt: "" },
+      $expr: { $lte: ["$lastTradeAt", "$recycledAt"] },
+    };
+    const oldEnough = { ...withTradeEvidence, lastTradeAt: { $type: "date", $lte: at(5) } };
+    const unclaimed = { ...oldEnough, reusedByEid: { $exists: false } };
     const historySteps = [
       [{}, 50],
       [inactive, 42],
-      [{ ...inactive, recycledAt: { $type: "date" } }, 39],
-      [oldEnough, 26],
-      [traded, 11],
+      [withDate, 39],
+      [traded, 26],
+      [withTradeEvidence, 15],
+      [oldEnough, 11],
       [unclaimed, 8],
       [{ ...unclaimed, $or: [{ reuseCount: { $lt: 1 } }, { reuseCount: { $exists: false } }] }, 3],
     ];
@@ -98,10 +106,66 @@ describe("execute wallet reuse diagnostics", () => {
     assert.deepEqual(summary, {
       asOf: now.toISOString(),
       cutoff: at(5).toISOString(),
-      history: { total: 50, inactive: 42, withRecycleDate: 39, oldEnough: 26, traded: 11, unclaimed: 8, eligible: 3 },
+      history: { total: 50, inactive: 42, withRecycleDate: 39, traded: 26, withTradeEvidence: 15, lastTradeOldEnough: 11, unclaimed: 8, eligible: 3 },
       pool: { ended: 40, endedOldEnough: 29 },
     });
     assert.equal(historySteps.length + poolSteps.length, 0);
+  });
+
+  it("audits ended pool records without requiring the recovery date to be five days old", async () => {
+    const options = { readPreference: "primary", maxTimeMS: 5000 };
+    const poolRow = (id, patch = {}) => ({ _id: id, address: `address-${id}`, useEid: Long.fromNumber(id), useLine: 100 + id, useTime: at(8), endTime: at(5), ...patch });
+    const rows = [poolRow(1, { endTime: now }), poolRow(2), poolRow(3), poolRow(4), poolRow(5), poolRow(6), poolRow(7), poolRow(8), poolRow(9, { useTime: at(4) }), poolRow(10), poolRow(11)];
+    const wallet = { _id: oid(7), wid: 1 };
+    const canonical = new Map([
+      [1, { ...wallet, _id: oid(10), isActive: false, lastTradeAt: at(6), lastTradeSignature: "saved" }],
+      [2, { ...wallet, hasTransaction: true, lastTradeAt: at(4), lastTradeSignature: "outside" }],
+      [5, { ...wallet, _id: oid(11) }], [6, { ...wallet, reuseCount: 1 }],
+      [7, wallet], [8, wallet], [10, { ...wallet, _id: oid(4) }], [11, wallet],
+    ]);
+    const assertProjection = (read) => {
+      assert.equal(read.readPreference, options.readPreference);
+      assert.equal(read.maxTimeMS, options.maxTimeMS);
+      assert.equal(Object.hasOwn(read.projection, "privateKey"), false);
+    };
+    let closed = false;
+    const pool = { find: (filter, read) => {
+      assert.deepEqual(filter, { status: "ended", endTime: { $type: "date", $lte: now } });
+      assertProjection(read);
+      return { sort(order) {
+        assert.deepEqual(order, { endTime: 1, _id: 1 });
+        return {
+          async *[Symbol.asyncIterator]() { yield* rows; },
+          async close() { closed = true; },
+        };
+      } };
+    } };
+    const histories = { findOne: async ({ address }, read) => {
+      assertProjection(read);
+      return address === rows[2].address ? { _id: oid(4) } : null;
+    } };
+    const wallets = { findOne: async (filter, read) => {
+      assertProjection(read);
+      const row = rows[filter.walletAddressId - 1];
+      assert.deepEqual(filter, { address: row.address, eid: row.useEid, walletAddressId: row._id });
+      return canonical.get(row._id);
+    } };
+    const batches = { findOne: async (filter, read) => {
+      assertProjection(read);
+      const row = rows[filter.eid.toNumber() - 1];
+      assert.deepEqual(filter, { eid: row.useEid, line: row.useLine });
+      if (row._id === 7) return null;
+      if (row._id === 8) return { active: true };
+      if (row._id === 11) return { active: false, bossPending: true };
+      return { active: false, ...(row._id === 1 && { bossStatus: "retired" }) };
+    } };
+    assert.deepEqual(await auditLegacyPool({ pool, wallets, histories, batches, asOf: now }), {
+      asOf: now.toISOString(), cutoff: at(5).toISOString(), walletIdCutoff: at(10).toISOString(),
+      scanned: 11, existingHistory: 1, invalidPoolData: 1, canonicalMismatch: 2, outsideWalletWindow: 1,
+      priorReuseOrInvalidState: 1, batchMismatch: 1, batchNotRetired: 2, metadataCandidates: 2,
+      alreadyInactive: 1, needsInactive: 1, savedTradeInWindow: 1, savedTradeOldEnough: 1, needsTradeVerification: 1,
+    });
+    assert.equal(closed, true);
   });
 });
 
@@ -147,6 +211,20 @@ describe("execute wallet one-time backfill", () => {
     assert.deepEqual(mock.writes[1].filter.lastTradeSignature, { $exists: false });
     assert.equal((await backfill(options)).skipped, 1);
     assert.equal(scans, 1);
+  });
+
+  it("rechecks an existing history without trade evidence instead of copying a potentially stale wallet timestamp", async () => {
+    const wallet = { _id: oid(8), address, eid: 6, wid: 2, createTime: at(8), lastTradeAt: at(6), lastTradeSignature: "older-while-active", hasTransaction: true };
+    const history = { _id: oid(3), sourceExecuteWalletId: wallet._id, address, eid: 6, wid: 2, line: 4, active: false, createTime: at(8), recycledAt: at(3) };
+    const mock = mockCollections([wallet], [history]);
+    const result = await backfill({ ...mock, apply: true, now, lookupTrade: async ({ start, end }) => {
+      assert.deepEqual(start, at(8));
+      assert.deepEqual(end, at(3));
+      return trade;
+    } });
+    assert.equal(result.updated, 1);
+    assert.equal(history.lastTradeAt, trade.lastTradeAt);
+    assert.equal(history.lastTradeSignature, trade.lastTradeSignature);
   });
 
   it("does not invent a recycle date or transaction success when RPC fails", async () => {
@@ -199,5 +277,31 @@ describe("execute wallet one-time backfill", () => {
     assert.deepEqual(await findLatestTrade(options), trade);
     options.connection.getParsedTransactions = async () => [null, transaction("sell")];
     assert.deepEqual(await findLatestTrade(options), { status: "incomplete" });
+  });
+
+  it("does not report an older finalized swap when a newer swap is still confirming", async () => {
+    const time = at(4).getTime() / 1000;
+    const signatures = [
+      { signature: "transfer", blockTime: time, err: null, confirmationStatus: "confirmed" },
+      { signature: "newer", blockTime: time, err: null, confirmationStatus: "confirmed" },
+      { signature: "trade-signature", blockTime: time, err: null, confirmationStatus: "finalized" },
+    ];
+    const options = {
+      address, start: at(8), end: now, rpc: (request) => request(), signatureCommitment: "confirmed",
+      connection: {
+        async getSignaturesForAddress(key, args, commitment) {
+          assert.equal(commitment, "confirmed");
+          return signatures;
+        },
+        async getParsedTransactions(keys, config) {
+          assert.equal(config.commitment, "confirmed");
+          assert.deepEqual(keys, ["transfer", "newer", "trade-signature"]);
+          return [transaction("sell"), transaction("buy", { signature: "newer" }), transaction("claim_cashback", { signature: "transfer" })];
+        },
+      },
+    };
+    assert.deepEqual(await findLatestTrade(options), { status: "incomplete" });
+    signatures[1].confirmationStatus = "finalized";
+    assert.deepEqual(await findLatestTrade(options), { ...trade, lastTradeSignature: "newer" });
   });
 });
