@@ -109,7 +109,7 @@
 { "line": 1, "walletSource": "addressPool" }
 ```
 
-`walletSource: "addressPool"` 从地址维护表中选择 `unused` 地址，数量必须等于 `walletConfig.length`，按 `walletConfig` 下标建立关联，并按每项 `transferAmount` 向地址转 SOL；全部分配成功后状态改为 `in_use`。另外两种来源为 `new`（默认）和 `lineHistory`（同线路历史复用）。
+`walletSource: "addressPool"` 从地址维护表中选择 `unused` 地址，数量必须等于 `walletConfig.length`，按 `walletConfig` 下标建立关联，并按每项 `transferAmount` 向地址转 SOL；全部分配成功后状态改为 `in_use`。另外两种来源为 `new`（默认）和 `lineHistory`（不限来源线路的历史复用）。
 
 如果当前批次已经生成钱包（`walletsExist=true`），则沿用原来的补款规则：读取当前批次活动钱包，跳过余额大于 0 的钱包，只给余额为 0 的钱包转入对应 `transferAmount`。全部钱包都有余额时返回 `no wallet to transfer`。补款确认成功后，仅将本次补款且关联当前 `eid` 的维护地址恢复为 `in_use`，更新 `useTime` 并清除 `endTime`；本次跳过的钱包状态不变。不新建地址或重新分配地址。
 
@@ -153,7 +153,7 @@ endTime = now
 - 不迁移已有 `ExecuteWallet` 到地址维护表；维护表仅管理新预生成的旧地址。
 - 新增字段为可选，已有执行钱包读取逻辑兼容无 `walletAddressId` 的记录。
 - `generateWallets` 不传 `walletSource` 时默认为 `new`；自动任务继续走默认逻辑。客户端须移除 `isOld` 和 `reuseLineWallets`，旧字段存在即拒绝请求。
-- 公共地址池不会将已结束的地址分配给其他批次；同一批次可以重新补款启用，结束后保留维护记录，不物理删除。同线路历史复用是独立来源。
+- 公共地址池不会将已结束的地址分配给其他批次；同一批次可以重新补款启用，结束后保留维护记录，不物理删除。跨线路历史复用走独立的 `lineHistory` 来源，不从 `unused` 地址池领取。
 
 ## 9. 验收标准
 

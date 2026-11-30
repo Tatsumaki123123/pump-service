@@ -28,6 +28,7 @@ module.exports = (app) => {
   );
 
   WalletHistorySchema.index({ line: 1, active: 1, reusedByEid: 1, eid: -1, recycledAt: -1 });
+  WalletHistorySchema.index({ active: 1, hasTransaction: 1, eid: 1, recycledAt: 1, wid: 1, _id: 1 });
   WalletHistorySchema.index({ sourceExecuteWalletId: 1 });
 
   return mongoose.model("ExecuteWalletHistory", WalletHistorySchema);

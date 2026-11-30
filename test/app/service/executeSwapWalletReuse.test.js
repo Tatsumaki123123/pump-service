@@ -116,8 +116,20 @@ describe("executeSwap wallet source selection", () => {
   });
 });
 
-describe("executeSwap same-line wallet reuse", () => {
-  it("reassigns a recycled address in place and preserves its old batch history", async () => {
+describe("executeSwap historical wallet reuse", () => {
+  function historyCursor(rows, { onRead = () => {}, onClose = () => {} } = {}) {
+    return () => ({
+      cursor: ({ batchSize }) => {
+        assert.equal(batchSize, 50);
+        let index = 0;
+        return {
+          next: async () => { onRead(); return rows[index++] ?? null; },
+          close: async () => onClose(),
+        };
+      },
+    });
+  }
+  it("moves a recycled address to another line without rewriting the source history", async () => {
     const keypair = Keypair.generate();
     const boss = Keypair.generate();
     const recycledAt = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
@@ -135,14 +147,21 @@ describe("executeSwap same-line wallet reuse", () => {
       reuseCount: 0,
       createTime,
       recycledAt,
+      walletAddressId: "pool-id",
     };
     const updates = [];
+    const poolLookups = [];
+    const poolUpdates = [];
+    const walletLookups = [];
+    let reads = 0;
+    let closed = false;
     let funded;
     let historyQuery;
     const service = Object.create(ExecuteSwap.prototype);
     service.ctx = {
       model: {
         ExecuteWallet: {
+          exists: (filter) => ({ read: async () => { walletLookups.push(filter); return true; } }),
           updateOne: async (filter, update) => {
             updates.push({ filter, update });
             return { matchedCount: 1 };
@@ -152,9 +171,15 @@ describe("executeSwap same-line wallet reuse", () => {
           find: (filter) => {
             historyQuery = filter;
             return {
-              sort: () => ({
-                read: () => ({ lean: async () => [history] }),
-              }),
+              sort: (sort) => {
+                assert.deepEqual(sort, { eid: 1, recycledAt: 1, wid: 1, _id: 1 });
+                return {
+                  read: () => ({ lean: historyCursor([history], {
+                    onRead: () => reads++,
+                    onClose: () => { closed = true; },
+                  }) }),
+                };
+              },
             };
           },
           updateOne: async (filter, update) => {
@@ -162,7 +187,13 @@ describe("executeSwap same-line wallet reuse", () => {
             return { matchedCount: 1 };
           },
         },
-        ExecuteWalletAddress: {},
+        ExecuteWalletAddress: {
+          exists: (filter) => ({ read: async () => { poolLookups.push(filter); return true; } }),
+          updateOne: async (filter, update) => {
+            poolUpdates.push({ filter, update });
+            return { matchedCount: 1 };
+          },
+        },
         ExecuteData: {
           updateOne: async (filter, update) => {
             updates.push({ filter, update });
@@ -178,14 +209,24 @@ describe("executeSwap same-line wallet reuse", () => {
     };
 
     const result = await service.generateWalletsFromLineHistory(
-      { line: 1, eid: 20, active: true },
+      { line: 2, eid: 20, active: true },
       boss,
       [0.5],
       async () => {},
     );
 
+    assert.equal(Object.hasOwn(historyQuery, "line"), false);
     assert.equal(historyQuery.recycledAt.$type, "date");
     assert.equal(historyQuery.hasTransaction, true);
+    assert.equal(reads, 1);
+    assert.equal(closed, true);
+    assert.equal(walletLookups[0].isActive, false);
+    assert.deepEqual(walletLookups[0].$or, historyQuery.$or);
+    assert.deepEqual(poolLookups, [{ _id: "pool-id", address: history.address, status: "ended", useLine: 1, useEid: 10 }]);
+    assert.equal(poolUpdates.length, 1);
+    assert.deepEqual(poolUpdates[0].filter, poolLookups[0]);
+    assert.equal(poolUpdates[0].update.$set.useLine, 2);
+    assert.equal(poolUpdates[0].update.$set.useEid, 20);
     assert.deepEqual(historyQuery.$or, [
       { reuseCount: { $lt: 1 } },
       { reuseCount: { $exists: false } },
@@ -212,7 +253,7 @@ describe("executeSwap same-line wallet reuse", () => {
     assert.equal(updates.some(({ filter }) => filter.eid === 20 && filter.active === true), true);
   });
 
-  it("restores a claim when the canonical wallet row cannot be reassigned", async () => {
+  it("restores the original line and releases the claim if cross-line reassignment fails", async () => {
     const keypair = Keypair.generate();
     const history = {
       _id: "history-id",
@@ -224,23 +265,26 @@ describe("executeSwap same-line wallet reuse", () => {
       wid: 3,
       active: false,
       createTime: new Date("2026-11-20T12:00:00.000Z"),
-      recycledAt: new Date("2026-11-28T12:00:00.000Z"),
+      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      walletAddressId: "pool-id",
     };
     const historyUpdates = [];
     const walletUpdates = [];
+    const poolUpdates = [];
     const service = Object.create(ExecuteSwap.prototype);
     service.ctx = {
       model: {
         ExecuteWallet: {
+          exists: () => ({ read: async () => true }),
           updateOne: async (filter, update) => {
             walletUpdates.push({ filter, update });
-            return { matchedCount: walletUpdates.length === 1 ? 0 : 1 };
+            return { matchedCount: 0 };
           },
         },
         ExecuteWalletHistory: {
           find: () => ({
             sort: () => ({
-              read: () => ({ lean: async () => [history] }),
+              read: () => ({ lean: historyCursor([history]) }),
             }),
           }),
           updateOne: async (filter, update) => {
@@ -248,25 +292,37 @@ describe("executeSwap same-line wallet reuse", () => {
             return { matchedCount: 1 };
           },
         },
-        ExecuteWalletAddress: {},
+        ExecuteWalletAddress: {
+          exists: () => ({ read: async () => true }),
+          updateOne: async (filter, update) => {
+            poolUpdates.push({ filter, update });
+            return { matchedCount: 1 };
+          },
+        },
       },
     };
     service.isExecuteWalletEmpty = async () => true;
     service.fundExecuteWallets = async () => {
-      throw new Error("funding should not start after reassignment fails");
+      assert.fail("funding should not start after reassignment fails");
     };
 
     await assert.rejects(
       () => service.generateWalletsFromLineHistory(
-        { line: 1, eid: 20, active: true },
+        { line: 2, eid: 20, active: true },
         Keypair.generate(),
         [0.5],
         async () => {},
       ),
-      /Canonical wallet row changed/,
+      /^Error: Canonical wallet row changed/,
     );
 
+    assert.equal(poolUpdates.length, 2);
+    assert.equal(poolUpdates[0].filter.useLine, 1);
+    assert.equal(poolUpdates[0].update.$set.useLine, 2);
+    assert.deepEqual(poolUpdates[1].filter, { _id: "pool-id", address: history.address, status: "in_use", useLine: 2, useEid: 20 });
+    assert.deepEqual(poolUpdates[1].update.$set, { status: "ended", useLine: 1, useEid: 10, endTime: history.recycledAt });
     assert.equal(walletUpdates.length, 2);
+    assert.equal(walletUpdates[1].filter.eid, 20);
     assert.equal(walletUpdates[1].update.$set.eid, history.eid);
     assert.equal(walletUpdates[1].update.$set.isActive, false);
     assert.deepEqual(walletUpdates[1].update.$unset, {
@@ -282,6 +338,62 @@ describe("executeSwap same-line wallet reuse", () => {
     });
   });
 
+  it("allows only one target line to claim and fund the same history record", async () => {
+    const wallet = Keypair.generate();
+    const history = {
+      _id: "shared-history",
+      sourceExecuteWalletId: "shared-wallet",
+      address: wallet.publicKey.toBase58(),
+      privateKey: bs58.encode(wallet.secretKey),
+      line: 3,
+      eid: 10,
+      wid: 1,
+      recycledAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+    };
+    let claim;
+    let arrivals = 0;
+    let letClaimsProceed;
+    const bothReady = new Promise((resolve) => { letClaimsProceed = resolve; });
+    const assigned = [];
+    const funded = [];
+    const model = {
+      ExecuteWalletHistory: {
+        find: () => ({ sort: () => ({ read: () => ({ lean: historyCursor([history]) }) }) }),
+        async updateOne(filter, update) {
+          assert.equal(filter._id, history._id);
+          assert.deepEqual(filter.reusedByEid, { $exists: false });
+          if (++arrivals === 2) letClaimsProceed();
+          await bothReady;
+          if (claim) return { matchedCount: 0 };
+          claim = update.$set.reusedByEid;
+          return { matchedCount: 1 };
+        },
+      },
+      ExecuteWallet: {
+        exists: () => ({ read: async () => true }),
+        async updateOne(filter, update) {
+          assert.equal(filter.eid, history.eid);
+          assert.equal(filter.isActive, false);
+          assigned.push(update.$set.eid);
+          return { matchedCount: 1 };
+        },
+      },
+      ExecuteData: { updateOne: async () => ({ matchedCount: 1 }) },
+    };
+    const apply = (line, eid) => {
+      const service = Object.create(ExecuteSwap.prototype);
+      service.ctx = { model };
+      service.isExecuteWalletEmpty = async () => true;
+      service.fundExecuteWallets = async (batch) => funded.push(batch.eid);
+      return service.generateWalletsFromLineHistory({ line, eid }, Keypair.generate(), [0.5], async () => {});
+    };
+    const results = await Promise.allSettled([apply(1, 20), apply(2, 21)]);
+    assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1);
+    assert.match(results.find(({ status }) => status === "rejected").reason.message, /^Historical wallet claim changed/);
+    assert.deepEqual(assigned, [claim]);
+    assert.deepEqual(funded, [claim]);
+  });
+
   it("accepts an explicit ISO time cutoff", async () => {
     let historyQuery;
     const service = Object.create(ExecuteSwap.prototype);
@@ -293,7 +405,7 @@ describe("executeSwap same-line wallet reuse", () => {
             historyQuery = filter;
             return {
               sort: () => ({
-                read: () => ({ lean: async () => [] }),
+                read: () => ({ lean: historyCursor([]) }),
               }),
             };
           },
@@ -337,7 +449,7 @@ describe("executeSwap same-line wallet reuse", () => {
             historyQuery = filter;
             return {
               sort: () => ({
-                read: () => ({ lean: async () => [] }),
+                read: () => ({ lean: historyCursor([]) }),
               }),
             };
           },
@@ -369,7 +481,7 @@ describe("executeSwap same-line wallet reuse", () => {
             historyQuery = filter;
             return {
               sort: () => ({
-                read: () => ({ lean: async () => [] }),
+                read: () => ({ lean: historyCursor([]) }),
               }),
             };
           },
@@ -411,10 +523,13 @@ describe("executeSwap same-line wallet reuse", () => {
     const service = Object.create(ExecuteSwap.prototype);
     service.ctx = {
       model: {
-        ExecuteWallet: { updateOne: async () => { throw new Error("canonical row must not change"); } },
+        ExecuteWallet: {
+          exists: () => ({ read: async () => true }),
+          updateOne: async () => assert.fail("canonical row must not change"),
+        },
         ExecuteWalletHistory: {
           find: () => ({
-            sort: () => ({ read: () => ({ lean: async () => [history] }) }),
+            sort: () => ({ read: () => ({ lean: historyCursor([history]) }) }),
           }),
           updateOne: async (filter) => {
             claimFilter = filter;
@@ -531,7 +646,7 @@ describe("executeSwap same-line wallet reuse", () => {
         ExecuteWalletHistory: {
           find: () => ({
             sort: () => ({
-              read: () => ({ lean: async () => [] }),
+              read: () => ({ lean: historyCursor([]) }),
             }),
           }),
         },

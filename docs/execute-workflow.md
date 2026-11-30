@@ -179,7 +179,7 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 
 ### 3.3 生成或补充 `ExecuteWallet`
 
-入口：`POST /v1/execute/generateWallets`，例如 `{ "line": 1, "walletSource": "lineHistory" }`。`walletSource` 可选 `new`（默认）、`addressPool`（公共预生成地址池）或 `lineHistory`（同线路历史钱包）。旧字段 `isOld`、`reuseLineWallets` 不再接受。
+入口：`POST /v1/execute/generateWallets`，例如 `{ "line": 1, "walletSource": "lineHistory" }`。`line` 是接收钱包的目标线路。`walletSource` 可选 `new`（默认）、`addressPool`（公共预生成地址池）或 `lineHistory`（不限来源线路的历史钱包）。旧字段 `isOld`、`reuseLineWallets` 不再接受。
 
 调用 `executeSwap.generateWallets(line, walletSource, reuseOptions)`：
 
@@ -191,7 +191,7 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 
 - `new`：按 `walletConfig` 生成并写入同样数量的 `ExecuteWallet`，现有 `keypair.json` 导出行为不变。
 - `addressPool`：从公共预生成地址池领取足量的 `unused` 地址。
-- `lineHistory`：复用同线路已回收、有交易记录且未复用过的钱包；默认要求至少 5 天前回收。仅此模式可传 `reuseBeforeDays`、带时区的 `reuseBeforeTime` 或独占上界 `reuseBeforeEid`，三选一。符合条件的地址不足时直接报错，不切换来源。
+- `lineHistory`：从所有线路的历史记录中，按旧批次优先选取已回收、有交易记录且未复用过的钱包；默认要求至少 5 天前回收。仅此模式可传 `reuseBeforeDays`、带时区的 `reuseBeforeTime` 或独占上界 `reuseBeforeEid`，三选一。符合条件的地址不足时直接报错，不切换来源。领取时保留原批次历史，并将钱包及关联的地址池记录绑定到目标批次。
 - 从 boss 向本批次选定的钱包转入对应的 `transferAmount`。
 
 **批次已有钱包：**
