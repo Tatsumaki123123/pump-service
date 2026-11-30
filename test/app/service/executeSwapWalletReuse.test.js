@@ -6,6 +6,7 @@ process.env.JITO_RPC = process.env.JITO_RPC || "http://127.0.0.1:8899";
 
 const bs58 = require("bs58");
 const { Keypair } = require("@solana/web3.js");
+const { ACCOUNT_SIZE, AccountLayout, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } = require("@solana/spl-token");
 const ExecuteSwap = require("../../../app/service/executeSwap");
 const ExecuteSwapController = require("../../../app/controller/executeSwap");
 const AxiomWallet = require("../../../app/service/axiomWallet");
@@ -118,10 +119,18 @@ function poolRow(wallet, fields = {}) {
 
 describe("executeSwap wallet recycle trade evidence", () => {
   it("writes recovery to the main wallet only and clears stale evidence if the latest trade is unavailable", async () => {
-    const originals = { getTokenAccountsByOwner: connection.getTokenAccountsByOwner, getBalance: connection.getBalance, getLatestBlockhash: connection.getLatestBlockhash };
+    const originals = {
+      getTokenAccountsByOwner: connection.getTokenAccountsByOwner,
+      getBalanceAndContext: connection.getBalanceAndContext,
+      getParsedTokenAccountsByOwner: connection.getParsedTokenAccountsByOwner,
+      getLatestBlockhash: connection.getLatestBlockhash,
+      sendTransaction: connection.sendTransaction,
+    };
     connection.getTokenAccountsByOwner = async () => ({ value: [] });
-    connection.getBalance = async () => 0;
+    connection.getBalanceAndContext = async () => ({ context: { slot: 100 }, value: 0 });
+    connection.getParsedTokenAccountsByOwner = async () => ({ context: { slot: 100 }, value: [] });
     connection.getLatestBlockhash = async () => ({ blockhash: "not-used", lastValidBlockHeight: 0 });
+    connection.sendTransaction = async () => assert.fail("an already empty wallet must not send a transfer");
     try {
       const keypair = Keypair.generate();
       const wallet = { address: keypair.publicKey.toBase58(), keypair };
@@ -147,7 +156,6 @@ describe("executeSwap wallet recycle trade evidence", () => {
         } };
         service.getWallets = async () => [wallet];
         service.getExecuteData = async () => ({ eid: 10, bossAddress: Keypair.generate().publicKey.toBase58() });
-        service.isExecuteWalletEmpty = async () => true;
         service.getRecycleTradeEvidence = async (selected, start, end) => {
           assert.equal(selected, wallet);
           assert.equal(start, createTime);
@@ -172,6 +180,166 @@ describe("executeSwap wallet recycle trade evidence", () => {
       Object.assign(connection, originals);
     }
   });
+});
+
+describe("executeSwap wallet recycle RPC slots", () => {
+  const atSlot = (slot, value) => ({ context: { slot }, value });
+  const parsedToken = (amount) => ({ account: { data: { parsed: { info: { tokenAmount: { amount } } } } } });
+
+  async function runRecycle(options, check) {
+    const keypair = Keypair.generate();
+    const address = keypair.publicKey.toBase58();
+    const boss = Keypair.generate().publicKey;
+    const txSlot = 110;
+    const initialBalance = options.initialBalance ?? 1000000;
+    const writes = [];
+    let balanceReads = 0, solSends = 0, closeSends = 0;
+    const tokenReads = new Map();
+    const service = Object.create(ExecuteSwap.prototype);
+    service.getWallets = async () => [{ address, keypair }];
+    service.getExecuteData = async () => ({ eid: 10, bossAddress: boss.toBase58() });
+    service.getRecycleTradeEvidence = async () => null;
+    service.ctx = { model: {
+      ExecuteWallet: {
+        findOne: () => read(() => ({ _id: "wallet", createTime: daysAgo(10) })),
+        updateOne: async (_, update) => { writes.push(update.$set); return { matchedCount: 1 }; },
+      },
+      ExecuteWalletAddress: { findOneAndUpdate: (_, update) => {
+        writes.push(update.$set);
+        return { lean: async () => ({ _id: "pool" }) };
+      } },
+    } };
+    const tokenAccount = Keypair.generate().publicKey;
+    const tokenData = Buffer.alloc(ACCOUNT_SIZE);
+    AccountLayout.encode({
+      mint: Keypair.generate().publicKey, owner: keypair.publicKey, amount: 0n,
+      delegateOption: 0, delegate: boss, state: 1, isNativeOption: 0, isNative: 0n,
+      delegatedAmount: 0n, closeAuthorityOption: 0, closeAuthority: boss,
+    }, tokenData);
+    const mocked = {
+      getTokenAccountsByOwner: async (_, { programId }) => atSlot(100,
+        options.closeSlot && programId.equals(TOKEN_PROGRAM_ID) ? [{
+          pubkey: tokenAccount, account: { owner: TOKEN_PROGRAM_ID },
+        }] : []),
+      getAccountInfo: async (pubkey) => {
+        assert.ok(pubkey.equals(tokenAccount));
+        return { owner: TOKEN_PROGRAM_ID, data: tokenData };
+      },
+      confirmTransaction: async () => {
+        if (options.closeError) throw options.closeError;
+        return atSlot(options.closeSlot, { err: null });
+      },
+      getLatestBlockhash: async () => ({ blockhash: boss.toBase58(), lastValidBlockHeight: 200 }),
+      getBalanceAndContext: async (pubkey, config) => {
+        assert.ok(pubkey.equals(keypair.publicKey));
+        if (++balanceReads === 1) {
+          assert.deepEqual(config, { commitment: "confirmed", ...(options.closeSlot ? { minContextSlot: options.closeSlot } : {}) });
+          return atSlot(options.closeSlot ?? 100, initialBalance);
+        }
+        const floor = initialBalance > 5000 ? txSlot : options.closeSlot ?? 100;
+        assert.deepEqual(config, { commitment: "confirmed", minContextSlot: floor });
+        return options.balance ? options.balance(balanceReads - 1, floor) : atSlot(floor, 0);
+      },
+      getParsedTokenAccountsByOwner: async (pubkey, { programId }, commitment) => {
+        assert.ok(pubkey.equals(keypair.publicKey));
+        assert.equal(commitment, "confirmed");
+        const name = programId.toBase58();
+        const count = (tokenReads.get(name) || 0) + 1;
+        tokenReads.set(name, count);
+        const floor = initialBalance > 5000 ? txSlot : options.closeSlot ?? 100;
+        return options.tokens ? options.tokens(programId, count, floor) : atSlot(floor, []);
+      },
+      sendTransaction: async (tx) => {
+        if (tx.version === undefined) { closeSends++; return "mock-close-signature"; }
+        solSends++;
+        if (options.sendError) throw options.sendError;
+        return bs58.encode(tx.signatures[0]);
+      },
+      getSignatureStatuses: async () => atSlot(115, [{
+        err: null, confirmationStatus: "confirmed", ...(!options.missingTxSlot && { slot: txSlot }),
+      }]),
+      getBlockHeight: async () => 111,
+    };
+    const originals = Object.fromEntries(Object.keys(mocked).map((name) => [name, connection[name]]));
+    Object.assign(connection, mocked);
+    try {
+      await check(() => service.recycleSolUnderLock(1, options.force ?? false, async () => {}), {
+        writes, tokenReads, get balanceReads() { return balanceReads; },
+        get solSends() { return solSends; }, get closeSends() { return closeSends; },
+      });
+    } finally {
+      Object.assign(connection, originals);
+    }
+  }
+
+  it("retries stale SOL and both token programs without sending the sweep twice", async () => {
+    await runRecycle({
+      balance: (attempt, floor) => {
+        if (attempt === 1) throw Object.assign(new Error("node behind"), { code: -32016 });
+        return attempt === 2 ? atSlot(floor - 1, 1000000) : atSlot(floor, 5000);
+      },
+      tokens: (_, attempt, floor) => attempt === 1 ? atSlot(floor - 1, [parsedToken("5")]) : atSlot(floor, [parsedToken("0")]),
+    }, async (recycle, result) => {
+      assert.equal(await recycle(), true);
+      assert.equal(result.solSends, 1);
+      assert.equal(result.balanceReads, 4);
+      assert.deepEqual([...result.tokenReads.values()], [2, 2]);
+      assert.equal(result.writes.length, 2);
+      assert.equal(result.writes[1].isActive, false);
+    });
+  });
+
+  it("uses the confirmation slot even when broadcast threw before returning a signature", async () => {
+    await runRecycle({ sendError: new Error("broadcast response lost") }, async (recycle, result) => {
+      assert.equal(await recycle(), true);
+      assert.equal(result.solSends, 1);
+      assert.equal(result.writes.length, 2);
+    });
+  });
+
+  it("checks the close slot even when the wallet no longer needs a SOL sweep", async () => {
+    await runRecycle({ closeSlot: 105, initialBalance: 0 }, async (recycle, result) => {
+      assert.equal(await recycle(), true);
+      assert.equal(result.closeSends, 1);
+      assert.equal(result.solSends, 0);
+      assert.equal(result.writes.length, 2);
+    });
+  });
+
+  it("does not retry a token close or sweep when close confirmation is unknown", async () => {
+    const closeError = new Error("close confirmation unavailable");
+    await runRecycle({ closeSlot: 105, closeError, force: true }, async (recycle, result) => {
+      await assert.rejects(recycle, closeError);
+      assert.equal(result.closeSends, 1);
+      assert.equal(result.solSends, 0);
+      assert.deepEqual(result.writes, []);
+    });
+  });
+
+  for (const [title, options, expected] of [
+    ["SOL remains above the reserve", { balance: (_, floor) => atSlot(floor, 5001) },
+      { status: 409, code: "WALLET_RECYCLE_ASSETS_REMAIN", message: /5001 lamports at slot/ }],
+    ["SPL Token still has a balance", { tokens: (program, _, floor) => atSlot(floor, program.equals(TOKEN_PROGRAM_ID) ? [parsedToken("1")] : []) },
+      { status: 409, code: "WALLET_RECYCLE_ASSETS_REMAIN", message: /SPL Token balance at slot/ }],
+    ["Token-2022 still has a balance", { tokens: (program, _, floor) => atSlot(floor, program.equals(TOKEN_2022_PROGRAM_ID) ? [parsedToken("1")] : []) },
+      { status: 409, code: "WALLET_RECYCLE_ASSETS_REMAIN", message: /Token-2022 balance at slot/ }],
+    ["a token read stays stale even though it reports zero", { tokens: (program, _, floor) => atSlot(floor - Number(program.equals(TOKEN_2022_PROGRAM_ID)), []) },
+      { status: 503, code: "WALLET_RECYCLE_RPC_SLOT_LAG", message: /slot 110: RPC returned slot 109/ }],
+    ["a token amount cannot be verified", { tokens: (_, __, floor) => atSlot(floor, [parsedToken(undefined)]) },
+      { status: 503, code: "WALLET_RECYCLE_ASSET_READ_FAILED", message: /unreadable token amount/ }],
+    ["the SOL read fails", { balance: () => { throw new Error("RPC unavailable"); } },
+      { status: 503, code: "WALLET_RECYCLE_ASSET_READ_FAILED", message: /SOL balance.*RPC read failed/ }],
+    ["the sweep confirmation has no transaction slot", { missingTxSlot: true },
+      { status: 503, code: "WALLET_RECYCLE_ASSET_READ_FAILED", message: /no valid transaction slot/ }],
+  ]) {
+    it(`keeps the wallet and pool unchanged when ${title}`, async () => {
+      await runRecycle(options, async (recycle, result) => {
+        await assert.rejects(recycle, expected);
+        assert.equal(result.solSends, 1);
+        assert.deepEqual(result.writes, []);
+      });
+    });
+  }
 });
 
 describe("executeSwap wallet source selection", () => {
@@ -428,7 +596,6 @@ describe("executeSwap main wallet reuse", () => {
   });
 
   it("checks both token programs and allows only the 5,000-lamport reserve", async () => {
-    const { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } = require("@solana/spl-token");
     const service = Object.create(ExecuteSwap.prototype);
     const publicKey = Keypair.generate().publicKey;
     const originals = { getBalance: connection.getBalance, getParsedTokenAccountsByOwner: connection.getParsedTokenAccountsByOwner };

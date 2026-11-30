@@ -31,6 +31,87 @@ const { WSOL_TOKEN_ACCOUNT, connection } = require("../constants/index");
 
 const TRANSFER_CONFIRM_TIMEOUT_MS = 10_000;
 const TRANSFER_STATUS_POLL_MS = 500;
+const WALLET_SLOT_RETRY_DELAYS_MS = [0, 120, 300, 600];
+const WALLET_RPC_READ_TIMEOUT_MS = 3000;
+const SOL_SWEEP_FEE_LAMPORTS = 5000;
+const isRpcSlot = (slot) => Number.isSafeInteger(slot) && slot >= 0;
+
+function walletAssetReadError(message, code = "WALLET_RECYCLE_ASSET_READ_FAILED") {
+  return Object.assign(new Error(message), { code, status: 503 });
+}
+
+async function readWalletRpcAtSlot(request, minContextSlot, label) {
+  let lagDetail;
+  for (const delay of WALLET_SLOT_RETRY_DELAYS_MS) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    let timer;
+    let response;
+    try {
+      response = await Promise.race([
+        Promise.resolve().then(request),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("RPC read timed out")), WALLET_RPC_READ_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (error) {
+      if (minContextSlot != null && (error?.code === -32016 ||
+        /minimum context slot has not been reached/i.test(error?.message))) {
+        lagDetail = "RPC node has not reached the minimum slot";
+        continue;
+      }
+      throw walletAssetReadError(`Cannot verify ${label}: RPC read failed`);
+    } finally {
+      clearTimeout(timer);
+    }
+    const slot = response?.context?.slot;
+    if (!isRpcSlot(slot)) throw walletAssetReadError(`Cannot verify ${label}: RPC returned no valid slot`);
+    if (minContextSlot == null || slot >= minContextSlot) return response;
+    lagDetail = `RPC returned slot ${slot}`;
+  }
+  throw walletAssetReadError(`Cannot verify ${label} at slot ${minContextSlot}: ${lagDetail}; retry when the RPC catches up`,
+    "WALLET_RECYCLE_RPC_SLOT_LAG");
+}
+
+async function readWalletSolAtSlot(connection, owner, commitment, minContextSlot) {
+  const label = `SOL balance for wallet ${owner.toBase58()}`;
+  const response = await readWalletRpcAtSlot(() => connection.getBalanceAndContext(owner, {
+    commitment, ...(minContextSlot == null ? {} : { minContextSlot }),
+  }), minContextSlot, label);
+  if (!Number.isSafeInteger(response.value) || response.value < 0) {
+    throw walletAssetReadError(`Cannot verify ${label}: invalid balance`);
+  }
+  return response;
+}
+
+async function verifyRecycledWalletAssets(connection, owner, minContextSlot) {
+  const address = owner.toBase58();
+  if (!isRpcSlot(minContextSlot)) throw walletAssetReadError(`Cannot verify wallet ${address}: missing recycle slot`);
+  const remaining = (detail) => Object.assign(
+    new Error(`Wallet ${address} still contains assets (${detail}); it cannot be marked recycled`),
+    { code: "WALLET_RECYCLE_ASSETS_REMAIN", status: 409 },
+  );
+  const commitment = "confirmed";
+  const sol = await readWalletSolAtSlot(connection, owner, commitment, minContextSlot);
+  if (sol.value > SOL_SWEEP_FEE_LAMPORTS) throw remaining(`${sol.value} lamports at slot ${sol.context.slot}`);
+  await Promise.all([
+    [TOKEN_PROGRAM_ID, "SPL Token"], [TOKEN_2022_PROGRAM_ID, "Token-2022"],
+  ].map(async ([programId, name]) => {
+    const label = `${name} balance for wallet ${address}`;
+    // web3.js v1 only accepts a commitment for parsed token reads. Enforce the
+    // same slot floor on the response locally, even when a node ignores it for SOL.
+    const { value, context } = await readWalletRpcAtSlot(
+      () => connection.getParsedTokenAccountsByOwner(owner, { programId }, commitment), minContextSlot, label,
+    );
+    if (!Array.isArray(value)) throw walletAssetReadError(`Cannot verify ${label}: invalid account list`);
+    for (const entry of value) {
+      const amount = entry?.account?.data?.parsed?.info?.tokenAmount?.amount;
+      if (typeof amount !== "string" || !/^(0|[1-9]\d*)$/.test(amount)) {
+        throw walletAssetReadError(`Cannot verify ${label}: unreadable token amount at slot ${context.slot}`);
+      }
+      if (amount !== "0") throw remaining(`${name} balance at slot ${context.slot}`);
+    }
+  }));
+}
 
 async function getSPLBalance(
   connection,
@@ -79,7 +160,19 @@ async function getSPLBalanceAmount(
   return "0";
 }
 
-async function closeAllTokenAccounts(connection, keypair, force = false) {
+async function closeAllTokenAccounts(connection, keypair, force = false, { returnContext = false } = {}) {
+  let closeSlot;
+  const confirmClose = async (signature) => {
+    const result = await connection.confirmTransaction(signature, "confirmed");
+    if (!returnContext) return;
+    if (!isRpcSlot(result?.context?.slot)) {
+      throw walletAssetReadError(`Cannot verify token account close ${signature}: missing confirmation slot`);
+    }
+    closeSlot = Math.max(closeSlot ?? 0, result.context.slot);
+    if (result.value?.err !== null) {
+      throw Object.assign(new Error(`Token account close ${signature} failed`), { code: "TOKEN_CLOSE_FAILED" });
+    }
+  };
   try {
     const wallet = keypair;
 
@@ -103,7 +196,7 @@ async function closeAllTokenAccounts(connection, keypair, force = false) {
     const volumeIxs = [];
     if (tokenAccounts.value.length === 0) {
       console.log("no token account");
-      return;
+      return returnContext ? { slot: closeSlot } : undefined;
     }
     let transaction = new Transaction();
     let len = 0;
@@ -207,9 +300,10 @@ async function closeAllTokenAccounts(connection, keypair, force = false) {
             skipPreflight: false,
           },
         );
-        await connection.confirmTransaction(signature, "confirmed");
+        await confirmClose(signature);
       } catch (error) {
-        if (!force) throw error;
+        // Recycle may retry an explicitly rejected close, but not an unknown outcome.
+        if (!force || (returnContext && error.code !== "TOKEN_CLOSE_FAILED")) throw error;
         console.log(
           chalk.yellow("Close account batch failed, retry one by one:"),
           error.message,
@@ -224,8 +318,9 @@ async function closeAllTokenAccounts(connection, keypair, force = false) {
                 skipPreflight: false,
               },
             );
-            await connection.confirmTransaction(signature, "confirmed");
+            await confirmClose(signature);
           } catch (singleError) {
+            if (returnContext && singleError.code !== "TOKEN_CLOSE_FAILED") throw singleError;
             console.log(
               chalk.yellow("Force recycle skip close failed account:"),
               ix.keys[0].pubkey.toBase58(),
@@ -237,26 +332,31 @@ async function closeAllTokenAccounts(connection, keypair, force = false) {
     }
 
     console.log("all token account closed");
-    return true;
+    return returnContext ? { slot: closeSlot } : true;
   } catch (error) {
+    if (returnContext) throw error;
     throw new Error(error);
   }
 }
 async function transferAllSol(
   connection, from, to, remain = 0, onPrepared,
-  { commitment = "confirmed", minimumTransferLamports = 1, confirmationTimeoutMs = TRANSFER_CONFIRM_TIMEOUT_MS } = {},
+  {
+    commitment = "confirmed", minimumTransferLamports = 1, confirmationTimeoutMs = TRANSFER_CONFIRM_TIMEOUT_MS,
+    returnContext = false, minContextSlot,
+  } = {},
 ) {
-  const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash(commitment);
-  const TRANSACTION_FEE = 5000;
-  const balance = await connection.getBalance(from.publicKey, commitment);
+  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(commitment);
+  const balanceRead = returnContext
+    ? await readWalletSolAtSlot(connection, from.publicKey, commitment, minContextSlot)
+    : null;
+  const balance = balanceRead ? balanceRead.value : await connection.getBalance(from.publicKey, commitment);
   // const ataRent = await connection.getMinimumBalanceForRentExemption(165); // ATA 大小约为 165 字节
   // const minRent = await connection.getMinimumBalanceForRentExemption(0);
   const minRent = 0;
 
   const remainAmount = remain * LAMPORTS_PER_SOL;
 
-  const minAmount = minRent + TRANSACTION_FEE + remainAmount;
+  const minAmount = minRent + SOL_SWEEP_FEE_LAMPORTS + remainAmount;
 
   if (balance - minAmount < minimumTransferLamports) {
     console.log(
@@ -264,7 +364,7 @@ async function transferAllSol(
         `Insufficient balance for ${from.publicKey.toBase58()}, skipping.`,
       ),
     );
-    return false;
+    return returnContext ? { transferred: false, slot: balanceRead.context.slot } : false;
   }
 
   const ix = SystemProgram.transfer({
@@ -285,6 +385,13 @@ async function transferAllSol(
   tx.sign([from]);
 
   const signature = bs58.encode(Buffer.from(tx.signatures[0]));
+  const confirmedResult = (status) => {
+    if (!returnContext) return true;
+    if (!isRpcSlot(status.slot)) {
+      throw walletAssetReadError(`Cannot verify SOL sweep ${signature}: confirmation has no valid transaction slot`);
+    }
+    return { transferred: true, signature, slot: Math.max(balanceRead.context.slot, status.slot) };
+  };
   await onPrepared?.({
     signature, blockhash, lastValidBlockHeight,
     transaction: Buffer.from(tx.serialize()).toString("base64"),
@@ -332,7 +439,7 @@ async function transferAllSol(
           status.confirmations === null)
       ) {
         console.log(chalk.green(`Transaction sent: ${signature}`));
-        return true;
+        return confirmedResult(status);
       }
       await new Promise((resolve) =>
         setTimeout(
@@ -349,7 +456,8 @@ async function transferAllSol(
   } catch (error) {
     if (
       error.code === "TRANSFER_FAILED" ||
-      error.code === "TRANSFER_CONFIRMATION_UNKNOWN"
+      error.code === "TRANSFER_CONFIRMATION_UNKNOWN" ||
+      error.code === "WALLET_RECYCLE_ASSET_READ_FAILED"
     ) {
       throw error;
     }
@@ -374,7 +482,7 @@ async function transferAllSol(
           status.confirmationStatus === "finalized" ||
           status.confirmations === null)
       ) {
-        return true;
+        return confirmedResult(status);
       }
       if (status) {
         const unknown = new Error(
@@ -391,10 +499,12 @@ async function transferAllSol(
         throw expired;
       }
     } catch (statusError) {
-      if (statusError.code === "TRANSFER_FAILED") throw statusError;
+      if (statusError.code === "TRANSFER_FAILED" || statusError.code === "WALLET_RECYCLE_ASSET_READ_FAILED") throw statusError;
     }
     const unknown = new Error(
-      `Transfer status is unknown for ${signature}; keep the pending boss and reconcile before retrying`,
+      returnContext
+        ? `SOL sweep status is unknown for ${signature}; reconcile before retrying`
+        : `Transfer status is unknown for ${signature}; keep the pending boss and reconcile before retrying`,
     );
     unknown.code = "TRANSFER_CONFIRMATION_UNKNOWN";
     throw unknown;
@@ -630,6 +740,7 @@ module.exports = {
   getSPLBalanceAmount,
   closeAllTokenAccounts,
   transferAllSol,
+  verifyRecycledWalletAssets,
   transferSol,
   isValidSolanaAddress,
   getTokenMeta,

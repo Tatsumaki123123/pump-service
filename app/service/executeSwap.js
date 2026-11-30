@@ -22,6 +22,7 @@ const {
   getSPLBalance,
   closeAllTokenAccounts,
   transferAllSol,
+  verifyRecycledWalletAssets,
   transferSol,
   isValidSolanaAddress,
   getTokenMeta,
@@ -931,19 +932,20 @@ class ExecuteSwap extends Service {
     }
 
     for (const wallet of wallets || []) {
-      await closeAllTokenAccounts(connection, wallet.keypair, force);
+      await assertLock();
+      const closed = await closeAllTokenAccounts(connection, wallet.keypair, force, { returnContext: true });
       console.log(chalk.green("transfer sol", wallet.address, executeData.bossAddress));
       await assertLock();
-      await transferAllSol(
+      const sweep = await transferAllSol(
         connection,
         wallet.keypair,
         new PublicKey(executeData.bossAddress),
         0,
         assertLock,
+        { returnContext: true, minContextSlot: closed.slot },
       );
-      if (!await this.isExecuteWalletEmpty(wallet.keypair.publicKey)) {
-        throw new Error(`Wallet ${wallet.address} still contains assets; it cannot be marked recycled`);
-      }
+      // Retry only reads, not the transfer; do not mark the wallet on a stale snapshot.
+      await verifyRecycledWalletAssets(connection, wallet.keypair.publicKey, sweep.slot);
 
       const currentWallet = await ctx.model.ExecuteWallet.findOne({
         eid: executeData.eid,
