@@ -12,7 +12,9 @@ const pump = require("../app/libs/pumpfun/IDL/pump-fun.json");
 const pumpAmm = require("../app/libs/pumpfun/IDL/pumpswap.json");
 const { RAYDIUM_CPMM_PROGRAM_ID, RAYDIUM_LAUNCHPAD_PROGRAM_ID } = require("../app/constants/raydium");
 
-const TEN_DAYS = 10 * 24 * 60 * 60 * 1000;
+const ONE_DAY = 24 * 60 * 60 * 1000;
+const TEN_DAYS = 10 * ONE_DAY;
+const DEFAULT_REUSE_DAYS = 5;
 const PAGE_SIZE = 20;
 const MAX_PAGES = 10;
 const DETAIL_BATCH = 8;
@@ -209,18 +211,61 @@ async function backfill({ collections, lookupTrade, apply = false, limit, now = 
   return summary;
 }
 
+async function diagnoseReuse({ histories, pool, asOf = new Date() }) {
+  // asOf changes the five-day cutoff only; the documents are read from the live database.
+  const cutoff = new Date(asOf.getTime() - DEFAULT_REUSE_DAYS * ONE_DAY);
+  const options = { readPreference: "primary", maxTimeMS: 5000 };
+  const inactive = { active: false };
+  const withDate = { ...inactive, recycledAt: { $type: "date" } };
+  const oldEnough = { ...inactive, recycledAt: { $type: "date", $lte: cutoff } };
+  const traded = { ...oldEnough, hasTransaction: true };
+  const unclaimed = { ...traded, reusedByEid: { $exists: false } };
+  const eligible = { ...unclaimed, $or: [{ reuseCount: { $lt: 1 } }, { reuseCount: { $exists: false } }] };
+  return {
+    asOf: asOf.toISOString(),
+    cutoff: cutoff.toISOString(),
+    history: {
+      total: await histories.countDocuments({}, options),
+      inactive: await histories.countDocuments(inactive, options),
+      withRecycleDate: await histories.countDocuments(withDate, options),
+      oldEnough: await histories.countDocuments(oldEnough, options),
+      traded: await histories.countDocuments(traded, options),
+      unclaimed: await histories.countDocuments(unclaimed, options),
+      eligible: await histories.countDocuments(eligible, options),
+    },
+    pool: {
+      ended: await pool.countDocuments({ status: "ended" }, options),
+      endedOldEnough: await pool.countDocuments({ status: "ended", endTime: { $type: "date", $lte: cutoff } }, options),
+    },
+  };
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
     apply: { type: "boolean" }, help: { type: "boolean" },
     config: { type: "string", default: "prod" },
-    limit: { type: "string" }, "rpc-rps": { type: "string", default: "8" },
+    limit: { type: "string" }, "rpc-rps": { type: "string" },
+    "diagnose-reuse": { type: "boolean" }, "as-of": { type: "string" },
   } });
   if (values.help) {
     console.log("node scripts/backfill-execute-wallets.js [--limit 100] [--apply] [--config prod|local] [--rpc-rps 8]");
+    console.log("node scripts/backfill-execute-wallets.js --diagnose-reuse [--config prod|local] [--as-of ISO-8601-with-timezone]");
     return;
   }
+  const diagnose = values["diagnose-reuse"];
+  if (diagnose && (values.apply || values.limit !== undefined || values["rpc-rps"] !== undefined)) {
+    throw new Error("--diagnose-reuse cannot be combined with --apply, --limit or --rpc-rps");
+  }
+  const referenceTime = values["as-of"];
+  let asOf;
+  if (referenceTime !== undefined) {
+    if (!diagnose || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(referenceTime) || Number.isNaN(Date.parse(referenceTime))) {
+      throw new Error("--as-of requires --diagnose-reuse and an ISO-8601 datetime with timezone");
+    }
+    asOf = new Date(referenceTime);
+  }
   const limit = Number(values.limit);
-  const rps = Number(values["rpc-rps"]);
+  const rps = Number(values["rpc-rps"] ?? 8);
   if (values.limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("--limit must be a positive integer");
   if (!Number.isFinite(rps) || rps <= 0 || rps > 20) throw new Error("--rpc-rps must be greater than 0 and at most 20");
   if (!["prod", "local"].includes(values.config)) throw new Error("--config must be prod or local");
@@ -233,26 +278,32 @@ async function main() {
   const config = require(`../config/config.${values.config}`)({ baseDir, name: "pump-service" }).mongoose.client;
   const uri = process.env.WALLET_BACKFILL_MONGO_URI || config.url;
   const endpoint = process.env.WALLET_BACKFILL_RPC_URL || process.env.RPC_URL;
-  if (!endpoint) throw new Error("RPC_URL or WALLET_BACKFILL_RPC_URL is required");
-  const connection = new Connection(endpoint, {
-    commitment: "finalized",
-    disableRetryOnRateLimit: true,
-    fetch: (url, options) => fetch(url, { ...options, signal: AbortSignal.timeout(15000) }),
-  });
+  if (!diagnose && !endpoint) throw new Error("RPC_URL or WALLET_BACKFILL_RPC_URL is required");
   const client = new MongoClient(uri, { ...config.options, serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000 });
   try {
     await client.connect();
     const db = client.db();
-    console.log(JSON.stringify({ mode: values.apply ? "apply" : "dry-run", config: values.config, database: db.databaseName }));
+    console.log(JSON.stringify({ mode: diagnose ? "diagnose-reuse" : values.apply ? "apply" : "dry-run", config: values.config, database: db.databaseName }));
     if (!await db.listCollections({ name: "executewallets" }, { nameOnly: true }).hasNext()) {
       throw new Error("ExecuteWallet collection is missing in the selected database");
     }
+    const histories = db.collection("executewallethistories", { promoteLongs: false });
+    const pool = db.collection("executewalletaddresses", { promoteLongs: false });
+    if (diagnose) {
+      console.log(JSON.stringify(await diagnoseReuse({ histories, pool, asOf }), null, 2));
+      return;
+    }
+    const connection = new Connection(endpoint, {
+      commitment: "finalized",
+      disableRetryOnRateLimit: true,
+      fetch: (url, options) => fetch(url, { ...options, signal: AbortSignal.timeout(15000) }),
+    });
     const rpc = createRpc(rps);
     const summary = await backfill({
       collections: {
         wallets: db.collection("executewallets", { promoteLongs: false }),
-        histories: db.collection("executewallethistories", { promoteLongs: false }),
-        pool: db.collection("executewalletaddresses", { promoteLongs: false }),
+        histories,
+        pool,
       },
       apply: values.apply,
       limit,
@@ -274,4 +325,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { backfill, findLatestTrade, isConfirmedSwap };
+module.exports = { backfill, diagnoseReuse, findLatestTrade, isConfirmedSwap };

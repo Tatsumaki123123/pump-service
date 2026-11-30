@@ -5,7 +5,7 @@ const { createHash } = require("node:crypto");
 const { mongo: { ObjectId } } = require("mongoose");
 const { Keypair } = require("@solana/web3.js");
 const bs58 = require("bs58");
-const { backfill, findLatestTrade, isConfirmedSwap } = require("../../../scripts/backfill-execute-wallets");
+const { backfill, diagnoseReuse, findLatestTrade, isConfirmedSwap } = require("../../../scripts/backfill-execute-wallets");
 const pump = require("../../../app/libs/pumpfun/IDL/pump-fun.json");
 
 const now = new Date("2026-11-30T02:00:00Z");
@@ -66,6 +66,44 @@ function mockCollections(walletRows, historyRows = [], poolRows = []) {
   };
   return { collections: { wallets, histories: collection(historyRows, "histories"), pool: collection(poolRows, "pool") }, writes, lookups };
 }
+
+describe("execute wallet reuse diagnostics", () => {
+  it("counts the progressively eligible cross-line histories and old ended pool rows without fetching wallet records", async () => {
+    const inactive = { active: false };
+    const oldEnough = { ...inactive, recycledAt: { $type: "date", $lte: at(5) } };
+    const traded = { ...oldEnough, hasTransaction: true };
+    const unclaimed = { ...traded, reusedByEid: { $exists: false } };
+    const historySteps = [
+      [{}, 50],
+      [inactive, 42],
+      [{ ...inactive, recycledAt: { $type: "date" } }, 39],
+      [oldEnough, 26],
+      [traded, 11],
+      [unclaimed, 8],
+      [{ ...unclaimed, $or: [{ reuseCount: { $lt: 1 } }, { reuseCount: { $exists: false } }] }, 3],
+    ];
+    const poolSteps = [
+      [{ status: "ended" }, 40],
+      [{ status: "ended", endTime: { $type: "date", $lte: at(5) } }, 29],
+    ];
+    function countOnly(steps) {
+      return { countDocuments: async (filter, options) => {
+        const [expectedFilter, count] = steps.shift();
+        assert.deepEqual(filter, expectedFilter);
+        assert.deepEqual(options, { readPreference: "primary", maxTimeMS: 5000 });
+        return count;
+      } };
+    }
+    const summary = await diagnoseReuse({ histories: countOnly(historySteps), pool: countOnly(poolSteps), asOf: now });
+    assert.deepEqual(summary, {
+      asOf: now.toISOString(),
+      cutoff: at(5).toISOString(),
+      history: { total: 50, inactive: 42, withRecycleDate: 39, oldEnough: 26, traded: 11, unclaimed: 8, eligible: 3 },
+      pool: { ended: 40, endedOldEnough: 29 },
+    });
+    assert.equal(historySteps.length + poolSteps.length, 0);
+  });
+});
 
 describe("execute wallet one-time backfill", () => {
   it("scans the last ten days by descending ObjectId, skips completed rows and cannot write in dry-run", async () => {

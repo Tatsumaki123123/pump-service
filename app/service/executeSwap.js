@@ -676,17 +676,39 @@ class ExecuteSwap extends Service {
     const candidates = [];
     const selectedAddresses = new Set();
     const bossAddress = boss.publicKey.toBase58();
+    const counts = { historyMatched: 0, missingWalletReferenceOrKey: 0, bossAddress: 0, duplicateAddress: 0, canonicalMismatch: 0, poolMismatch: 0, nonEmpty: 0 };
     try {
       for (let history = await histories.next(); history; history = await histories.next()) {
         await assertLock();
-        if (!history.sourceExecuteWalletId || !history.privateKey || history.address === bossAddress || selectedAddresses.has(history.address)) continue;
-        if (!await ExecuteWallet.exists(sourceWalletFilter(history)).read("primary")) continue;
-        if (history.walletAddressId && !await ExecuteWalletAddress.exists(sourcePoolFilter(history)).read("primary")) continue;
+        counts.historyMatched++;
+        if (!history.sourceExecuteWalletId || !history.privateKey) {
+          counts.missingWalletReferenceOrKey++;
+          continue;
+        }
+        if (history.address === bossAddress) {
+          counts.bossAddress++;
+          continue;
+        }
+        if (selectedAddresses.has(history.address)) {
+          counts.duplicateAddress++;
+          continue;
+        }
+        if (!await ExecuteWallet.exists(sourceWalletFilter(history)).read("primary")) {
+          counts.canonicalMismatch++;
+          continue;
+        }
+        if (history.walletAddressId && !await ExecuteWalletAddress.exists(sourcePoolFilter(history)).read("primary")) {
+          counts.poolMismatch++;
+          continue;
+        }
         const keypair = Keypair.fromSecretKey(bs58.decode(history.privateKey));
         if (keypair.publicKey.toBase58() !== history.address) {
           throw new Error(`Wallet ${history.address} private key does not match its address`);
         }
-        if (!await this.isExecuteWalletEmpty(keypair.publicKey)) continue;
+        if (!await this.isExecuteWalletEmpty(keypair.publicKey)) {
+          counts.nonEmpty++;
+          continue;
+        }
         candidates.push(history);
         selectedAddresses.add(history.address);
         if (candidates.length === amounts.length) break;
@@ -701,6 +723,15 @@ class ExecuteSwap extends Service {
         : reuseOptions.reuseBeforeTime != null
           ? `recycled before ${reuseOptions.reuseBeforeTime.toISOString()}`
           : `recycled at least ${reuseOptions.reuseBeforeDays ?? DEFAULT_WALLET_REUSE_BEFORE_DAYS} days ago`;
+      this.ctx.logger?.warn("[wallet-reuse] " + JSON.stringify({
+        targetLine: line,
+        targetEid: String(eid),
+        cutoff: (historyFilter.recycledAt.$lte ?? historyFilter.recycledAt.$lt)?.toISOString(),
+        beforeEid: reuseOptions.reuseBeforeEid,
+        need: amounts.length,
+        found: candidates.length,
+        ...counts,
+      }));
       throw new Error(`Not enough recycled wallets for line ${line} (${cutoffDescription}): need ${amounts.length}, found ${candidates.length}`);
     }
 

@@ -639,9 +639,11 @@ describe("executeSwap historical wallet reuse", () => {
     assert.equal(marked, false);
   });
 
-  it("rejects when the requested batch needs more recycled wallets than available", async () => {
+  it("distinguishes an empty history query from later checks without exposing wallet data", async () => {
     const service = Object.create(ExecuteSwap.prototype);
+    const warnings = [];
     service.ctx = {
+      logger: { warn: (line) => warnings.push(line) },
       model: {
         ExecuteWalletHistory: {
           find: () => ({
@@ -662,5 +664,48 @@ describe("executeSwap historical wallet reuse", () => {
       ),
       /Not enough recycled wallets for line 1 .*need 1, found 0/,
     );
+    assert.equal(warnings.length, 1);
+    const { cutoff, ...counts } = JSON.parse(warnings[0].slice("[wallet-reuse] ".length));
+    assert.equal(new Date(cutoff).toISOString(), cutoff);
+    assert.deepEqual(counts, {
+      targetLine: 1, targetEid: "20", need: 1, found: 0, historyMatched: 0,
+      missingWalletReferenceOrKey: 0, bossAddress: 0, duplicateAddress: 0, canonicalMismatch: 0, poolMismatch: 0, nonEmpty: 0,
+    });
+  });
+
+  it("reports why preselected histories fail subsequent reuse checks without claiming or funding", async () => {
+    const boss = Keypair.generate();
+    function row(id, keypair = Keypair.generate()) {
+      return { _id: id, sourceExecuteWalletId: id, address: keypair.publicKey.toBase58(), privateKey: bs58.encode(keypair.secretKey), eid: 10, wid: id, line: 1 };
+    }
+    const selected = row(6);
+    const rows = [
+      { ...row(1), privateKey: undefined }, row(2, boss), row(3),
+      { ...row(4), walletAddressId: 4 }, row(5), selected, { ...selected, _id: 7 },
+    ];
+    const warnings = [];
+    const service = Object.create(ExecuteSwap.prototype);
+    service.ctx = {
+      logger: { warn: (line) => warnings.push(line) },
+      model: {
+        ExecuteWalletHistory: { find: () => ({ sort: () => ({ read: () => ({ lean: historyCursor(rows) }) }) }) },
+        ExecuteWallet: { exists: ({ _id }) => ({ read: async () => _id !== 3 }) },
+        ExecuteWalletAddress: { exists: () => ({ read: async () => false }) },
+      },
+    };
+    service.isExecuteWalletEmpty = async (key) => key.toBase58() !== rows[4].address;
+    service.fundExecuteWallets = async () => assert.fail("selection failure must not fund wallets");
+    await assert.rejects(
+      () => service.generateWalletsFromLineHistory({ line: 10001, eid: 20n }, boss, [0.5, 0.5], async () => {}, { reuseBeforeEid: 15 }),
+      /need 2, found 1/,
+    );
+    assert.deepEqual(JSON.parse(warnings[0].slice("[wallet-reuse] ".length)), {
+      targetLine: 10001, targetEid: "20", beforeEid: 15, need: 2, found: 1, historyMatched: 7,
+      missingWalletReferenceOrKey: 1, bossAddress: 1, duplicateAddress: 1, canonicalMismatch: 1, poolMismatch: 1, nonEmpty: 1,
+    });
+    for (const { address, privateKey } of rows) {
+      assert.equal(warnings[0].includes(address), false);
+      if (privateKey) assert.equal(warnings[0].includes(privateKey), false);
+    }
   });
 });
