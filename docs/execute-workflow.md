@@ -202,7 +202,11 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 
 转账完成后，更新当前 `ExecuteData.walletsExist=true`。后续 `getWallets(line)` 默认只返回当前 `eid` 且 `isActive=true` 的钱包，结束回收时使用该查询；`getWallets(line, true)` 可查询当前批次的全部钱包。
 
-回收成功后，系统尝试核验并记录本批次最后一次已最终确认的买卖。RPC 超时、结果缺失或最新买卖尚未最终确认时，仍记录回收，但钱包暂不可复用。可执行 `node scripts/backfill-execute-wallets.js --config prod --diagnose-reuse` 只读查看交易证据和达标历史的数量。旧记录缺少交易时间时，先用 `node scripts/backfill-execute-wallets.js --config prod --limit 100` 试跑；回填不会补建缺失的历史记录。
+回收成功后，系统尝试核验并记录本批次最后一次已最终确认的买卖。RPC 超时、结果缺失或最新买卖尚未最终确认时，仍记录回收，但钱包暂不可复用。
+
+- `node scripts/backfill-execute-wallets.js --config prod --diagnose-reuse`：只查数据库，按复用条件逐步统计。
+- `node scripts/backfill-execute-wallets.js --config prod --history-only`：只读核验已回收、未领取且未超过复用次数的历史；仍按规范钱包 `_id` 倒序、只查最近 10 天，也可加 `--limit`。`noWindowSignatures`、`onlyFailedSignatures` 和 `noRecognizedSwap` 分别表示交易窗口内未返回签名、只有失败签名、存在成功链上交易却没有识别到该钱包的买卖。`historyWouldUpdateOldEnough` 是预计能补交易证据且最近买卖已满 5 天的历史条数，不包含分配前的地址池、私钥及余额校验。此模式不能与 `--apply` 同用。
+- `node scripts/backfill-execute-wallets.js --config prod --limit 100`：按规范钱包 `_id` 抽样试跑；不加 `--apply` 不写库，且不补建缺失的历史记录。旧地址池另用 `--audit-legacy-pool` 查数据库关联。
 
 ### 3.4 获取待选代币：`executeToken.getTokenList`
 

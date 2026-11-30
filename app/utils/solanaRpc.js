@@ -108,6 +108,9 @@ async function findLatestTrade({ connection, rpc, address, start, end, maxPages 
   const pageSize = 20;
   const batchSize = 8;
   let before;
+  let sawWindowSignature = false;
+  let sawSuccessfulSignature = false;
+  let sawUndatedSignature = false;
   for (let page = 0; page < maxPages; page++) {
     const signatures = await rpc(() => connection.getSignaturesForAddress(key, {
       limit: pageSize,
@@ -120,7 +123,10 @@ async function findLatestTrade({ connection, rpc, address, start, end, maxPages 
         reachedStart = true;
         break;
       }
-      if (!item.err && (!Number.isFinite(item.blockTime) || item.blockTime <= beforeTime)) eligible.push(item);
+      if (Number.isFinite(item.blockTime) && item.blockTime > beforeTime) continue;
+      if (Number.isFinite(item.blockTime)) sawWindowSignature = true;
+      else if (item.err) sawUndatedSignature = true;
+      if (!item.err) eligible.push(item);
     }
     for (let i = 0; i < eligible.length; i += batchSize) {
       const items = eligible.slice(i, i + batchSize);
@@ -131,17 +137,26 @@ async function findLatestTrade({ connection, rpc, address, start, end, maxPages 
       for (const item of items) {
         const transaction = bySignature.get(item.signature);
         if (!transaction?.meta) return { status: "incomplete" };
+        const blockTime = transaction.blockTime ?? item.blockTime;
+        if (Number.isFinite(blockTime)) {
+          if (blockTime < after || blockTime > beforeTime) continue;
+          sawWindowSignature = true;
+          if (transaction.meta.err === null) sawSuccessfulSignature = true;
+        } else {
+          sawUndatedSignature = true;
+        }
         if (!isConfirmedSwap(transaction, address)) continue;
-        if (signatureCommitment === "confirmed" && item.confirmationStatus !== "finalized") {
+        if (!Number.isFinite(blockTime) || (signatureCommitment === "confirmed" && item.confirmationStatus !== "finalized")) {
           return { status: "incomplete" };
         }
-        const blockTime = transaction.blockTime ?? item.blockTime;
-        if (!Number.isFinite(blockTime)) return { status: "incomplete" };
-        if (blockTime < after || blockTime > beforeTime) continue;
         return { status: "found", lastTradeAt: new Date(blockTime * 1000), lastTradeSignature: item.signature };
       }
     }
-    if (reachedStart || signatures.length < pageSize) return { status: "not_found" };
+    if (reachedStart || signatures.length < pageSize) {
+      if (sawUndatedSignature && !sawSuccessfulSignature) return { status: "incomplete" };
+      const reason = sawSuccessfulSignature ? "no_recognized_swap" : sawWindowSignature ? "only_failed_signatures" : "no_window_signatures";
+      return { status: "not_found", reason };
+    }
     const next = signatures.at(-1)?.signature;
     if (!next || next === before) return { status: "incomplete" };
     before = next;

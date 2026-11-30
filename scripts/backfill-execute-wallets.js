@@ -14,6 +14,12 @@ const TRADE_FIELDS = ["lastTradeAt", "lastTradeSignature"];
 const POSITION_FIELDS = ["address", "eid", "wid", "line", "isActive", "active", "reusedFromEid", "reusedByEid", "recycledAt"];
 const WALLET_FIELDS = { address: 1, eid: 1, wid: 1, isActive: 1, createTime: 1, reusedFromEid: 1, hasTransaction: 1, lastTradeAt: 1, lastTradeSignature: 1 };
 const HISTORY_FIELDS = { ...WALLET_FIELDS, line: 1, active: 1, recycledAt: 1, reusedByEid: 1 };
+const HISTORY_SCAN_FIELDS = { ...HISTORY_FIELDS, sourceExecuteWalletId: 1 };
+const NOT_FOUND_TALLIES = new Map([
+  ["no_window_signatures", "noWindowSignatures"],
+  ["only_failed_signatures", "onlyFailedSignatures"],
+  ["no_recognized_swap", "noRecognizedSwap"],
+]);
 
 function isDate(value) {
   return value instanceof Date && Number.isFinite(value.getTime());
@@ -65,6 +71,17 @@ function recordPatch(row, createdAt, trade, recycledAt, isHistory) {
   return patch;
 }
 
+async function readTradeWindow({ wallet, history, pool, readOptions }) {
+  const poolRow = wallet.eid != null && wallet.address
+    ? await pool.findOne({ address: wallet.address, useEid: wallet.eid }, { ...readOptions, projection: { status: 1, useTime: 1, endTime: 1, useLine: 1 } })
+    : null;
+  const createdAt = [wallet.createTime, poolRow?.useTime, history?.createTime, wallet.reusedFromEid == null ? wallet._id.getTimestamp() : null].find(isDate);
+  const poolEnd = poolRow?.status === "ended" && (!history || poolRow.useLine === history.line || history.line == null)
+    ? poolRow.endTime : null;
+  const recycledAt = [history?.recycledAt, poolEnd].find((value) => isDate(value) && (!createdAt || value >= createdAt));
+  return { createdAt, recycledAt };
+}
+
 async function backfill({ collections, lookupTrade, apply = false, limit, now = new Date(), onProgress = () => {} }) {
   const { wallets, histories, pool } = collections;
   // ObjectId only stores whole seconds; ceil excludes the entire older second.
@@ -86,13 +103,7 @@ async function backfill({ collections, lookupTrade, apply = false, limit, now = 
         summary.skipped++;
         continue;
       }
-      const poolRow = wallet.eid != null && wallet.address
-        ? await pool.findOne({ address: wallet.address, useEid: wallet.eid }, { projection: { status: 1, useTime: 1, endTime: 1, useLine: 1 } })
-        : null;
-      const createdAt = [wallet.createTime, poolRow?.useTime, history?.createTime, wallet.reusedFromEid == null ? wallet._id.getTimestamp() : null].find(isDate);
-      const poolEnd = poolRow?.status === "ended" && (!history || poolRow.useLine === history.line || history.line == null)
-        ? poolRow.endTime : null;
-      const recycledAt = [history?.recycledAt, poolEnd].find((value) => isDate(value) && (!createdAt || value >= createdAt));
+      const { createdAt, recycledAt } = await readTradeWindow({ wallet, history, pool });
       if (history && !recycledAt) summary.historyWithoutRecycleTime++;
       // A trade saved while the wallet was still active may not be its final swap.
       // For a recovered history, verify again unless the history itself has evidence.
@@ -124,6 +135,96 @@ async function backfill({ collections, lookupTrade, apply = false, limit, now = 
         else summary.conflicts++;
       }
       if (summary.scanned % 100 === 0) onProgress(summary);
+    }
+  } finally {
+    await cursor.close();
+  }
+  return summary;
+}
+
+async function dryRunRecoveredHistory({ collections, lookupTrade, limit, now = new Date() }) {
+  const { histories, wallets, pool } = collections;
+  const walletCutoff = ObjectId.createFromTime(Math.ceil((now.getTime() - TEN_DAYS) / 1000));
+  const tradeCutoff = new Date(now.getTime() - DEFAULT_REUSE_DAYS * ONE_DAY);
+  const readOptions = { readPreference: "primary", maxTimeMS: 5000 };
+  // The reference is the canonical wallet's ObjectId, not the date the history row was inserted.
+  const cursor = histories.find({
+    sourceExecuteWalletId: { $type: "objectId", $gte: walletCutoff },
+    active: false,
+    recycledAt: { $type: "date", $lte: now },
+    reusedByEid: { $exists: false },
+    $or: [{ reuseCount: { $lt: 1 } }, { reuseCount: { $exists: false } }],
+  }, { ...readOptions, projection: HISTORY_SCAN_FIELDS, batchSize: 20 }).sort({ sourceExecuteWalletId: -1, _id: -1 });
+  if (limit) cursor.limit(limit);
+  const summary = {
+    scanned: 0, skipped: 0, canonicalMismatch: 0, canonicalIneligible: 0, invalidTradeWindow: 0,
+    tradeFound: 0, tradeNotFound: 0, tradeIncomplete: 0, rpcErrors: 0,
+    noWindowSignatures: 0, onlyFailedSignatures: 0, noRecognizedSwap: 0, unclassifiedNotFound: 0,
+    historyEvidenceConflict: 0, historyWouldUpdate: 0, historyWouldUpdateOldEnough: 0,
+    walletIdCutoff: walletCutoff.getTimestamp().toISOString(), tradeCutoff: tradeCutoff.toISOString(),
+  };
+  try {
+    for await (const history of cursor) {
+      summary.scanned++;
+      if (!history.address || history.eid == null || history.wid == null) {
+        summary.canonicalMismatch++;
+        continue;
+      }
+      const wallet = await wallets.findOne({
+        _id: history.sourceExecuteWalletId, address: history.address, eid: history.eid, wid: history.wid,
+      }, { ...readOptions, projection: { ...WALLET_FIELDS, reuseCount: 1 } });
+      if (!wallet) {
+        summary.canonicalMismatch++;
+        continue;
+      }
+      if (wallet.isActive !== false || (Object.hasOwn(wallet, "reuseCount") && wallet.reuseCount !== 0)) {
+        summary.canonicalIneligible++;
+        continue;
+      }
+      const { createdAt } = await readTradeWindow({ wallet, history, pool, readOptions });
+      const end = history.recycledAt;
+      if (!createdAt || !isDate(end) || createdAt > end) {
+        summary.invalidTradeWindow++;
+        continue;
+      }
+      // Solana block time has second precision; keep this consistent with the RPC lookup.
+      const windowStart = Math.floor(createdAt.getTime() / 1000) * 1000;
+      let trade;
+      if (hasTradeDetails(history) && history.lastTradeAt.getTime() >= windowStart && history.lastTradeAt <= end) {
+        if (history.hasTransaction === true) {
+          summary.skipped++;
+          continue;
+        }
+        trade = { status: "found", lastTradeAt: history.lastTradeAt, lastTradeSignature: history.lastTradeSignature };
+      } else {
+        try {
+          trade = await lookupTrade({ address: history.address, start: createdAt, end });
+        } catch {
+          summary.rpcErrors++;
+          continue;
+        }
+        if (trade.status === "not_found") {
+          summary.tradeNotFound++;
+          summary[NOT_FOUND_TALLIES.get(trade.reason) ?? "unclassifiedNotFound"]++;
+          continue;
+        }
+        if (trade.status !== "found" || !hasTradeDetails(trade) ||
+            trade.lastTradeAt.getTime() < windowStart || trade.lastTradeAt > end) {
+          summary.tradeIncomplete++;
+          continue;
+        }
+        summary.tradeFound++;
+      }
+      const patch = recordPatch(history, createdAt, trade, end, true);
+      const tradeAt = patch.lastTradeAt ?? history.lastTradeAt;
+      const signature = patch.lastTradeSignature ?? history.lastTradeSignature;
+      if (patch.hasTransaction !== true || !isDate(tradeAt) ||
+          tradeAt.getTime() !== trade.lastTradeAt.getTime() || signature !== trade.lastTradeSignature) {
+        summary.historyEvidenceConflict++;
+        continue;
+      }
+      summary.historyWouldUpdate++;
+      if (tradeAt <= tradeCutoff) summary.historyWouldUpdateOldEnough++;
     }
   } finally {
     await cursor.close();
@@ -249,18 +350,24 @@ async function main() {
     apply: { type: "boolean" }, help: { type: "boolean" },
     config: { type: "string", default: "prod" },
     limit: { type: "string" }, "rpc-rps": { type: "string" },
-    "diagnose-reuse": { type: "boolean" }, "audit-legacy-pool": { type: "boolean" }, "as-of": { type: "string" },
+    "diagnose-reuse": { type: "boolean" }, "audit-legacy-pool": { type: "boolean" },
+    "history-only": { type: "boolean" }, "as-of": { type: "string" },
   } });
   if (values.help) {
     console.log("node scripts/backfill-execute-wallets.js [--limit 100] [--apply] [--config prod|local] [--rpc-rps 8]");
     console.log("node scripts/backfill-execute-wallets.js --diagnose-reuse [--config prod|local] [--as-of ISO-8601-with-timezone]");
     console.log("node scripts/backfill-execute-wallets.js --audit-legacy-pool [--config prod|local] [--as-of ISO-8601-with-timezone]");
+    console.log("node scripts/backfill-execute-wallets.js --history-only [--config prod|local] [--limit 100] [--rpc-rps 8]");
     return;
   }
   const diagnose = values["diagnose-reuse"];
   const audit = values["audit-legacy-pool"];
+  const historyOnly = values["history-only"];
   const readOnlyCheck = audit ? "audit-legacy-pool" : diagnose ? "diagnose-reuse" : null;
-  if (audit && diagnose) throw new Error("Use only one of --diagnose-reuse or --audit-legacy-pool");
+  if ([audit, diagnose, historyOnly].filter(Boolean).length > 1) {
+    throw new Error("Use only one of --diagnose-reuse, --audit-legacy-pool or --history-only");
+  }
+  if (historyOnly && values.apply) throw new Error("--history-only cannot be combined with --apply");
   if (readOnlyCheck && (values.apply || values.limit !== undefined || values["rpc-rps"] !== undefined)) {
     throw new Error(`--${readOnlyCheck} cannot be combined with --apply, --limit or --rpc-rps`);
   }
@@ -291,7 +398,7 @@ async function main() {
   try {
     await client.connect();
     const db = client.db();
-    console.log(JSON.stringify({ mode: readOnlyCheck ?? (values.apply ? "apply" : "dry-run"), config: values.config, database: db.databaseName }));
+    console.log(JSON.stringify({ mode: readOnlyCheck || (historyOnly ? "history-only" : values.apply ? "apply" : "dry-run"), config: values.config, database: db.databaseName }));
     if (!await db.listCollections({ name: "executewallets" }, { nameOnly: true }).hasNext()) {
       throw new Error("ExecuteWallet collection is missing in the selected database");
     }
@@ -313,11 +420,14 @@ async function main() {
       fetch: (url, options) => fetch(url, { ...options, signal: AbortSignal.timeout(15000) }),
     });
     const rpc = createRpc(rps);
-    const summary = await backfill({
+    const options = {
       collections: { wallets, histories, pool },
-      apply: values.apply,
       limit,
       lookupTrade: (params) => findLatestTrade({ ...params, connection, rpc, signatureCommitment: "confirmed" }),
+    };
+    const summary = historyOnly ? await dryRunRecoveredHistory(options) : await backfill({
+      ...options,
+      apply: values.apply,
       onProgress: (progress) => console.log(JSON.stringify({ progress })),
     });
     console.log(JSON.stringify(summary, null, 2));
@@ -335,4 +445,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { auditLegacyPool, backfill, diagnoseReuse, findLatestTrade, isConfirmedSwap };
+module.exports = { auditLegacyPool, backfill, diagnoseReuse, dryRunRecoveredHistory, findLatestTrade, isConfirmedSwap };

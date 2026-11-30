@@ -2,10 +2,11 @@
 
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
+const { spawnSync } = require("node:child_process");
 const { mongo: { Long, ObjectId } } = require("mongoose");
 const { Keypair } = require("@solana/web3.js");
 const bs58 = require("bs58");
-const { auditLegacyPool, backfill, diagnoseReuse, findLatestTrade, isConfirmedSwap } = require("../../../scripts/backfill-execute-wallets");
+const { auditLegacyPool, backfill, diagnoseReuse, dryRunRecoveredHistory, findLatestTrade, isConfirmedSwap } = require("../../../scripts/backfill-execute-wallets");
 const pump = require("../../../app/libs/pumpfun/IDL/pump-fun.json");
 
 const now = new Date("2026-11-30T02:00:00Z");
@@ -169,6 +170,81 @@ describe("execute wallet reuse diagnostics", () => {
   });
 });
 
+describe("execute wallet recovered-history dry-run", () => {
+  it("keeps the canonical ObjectId window, scans newest first and reports only patchable evidence", async () => {
+    const rows = [{ age: 11 }, { age: 10, result: { ...trade, lastTradeAt: at(5) } }, { age: 9, mismatch: true },
+      { age: 8, isActive: true }, { age: 7, result: { status: "not_found", reason: "no_window_signatures" } },
+      { age: 6.5, result: { status: "not_found", reason: "only_failed_signatures" } },
+      { age: 6, result: { status: "not_found", reason: "no_recognized_swap" } },
+      { age: 5, evidence: { lastTradeSignature: "different-transaction" }, result: trade },
+      { age: 4, result: trade }, { age: 3, result: { status: "incomplete" } },
+      { age: 2, evidence: { ...trade, lastTradeAt: at(1), hasTransaction: true } }];
+    const historyRows = rows.map((row, idx) => ({
+      _id: oid(0.1 + idx / 100), sourceExecuteWalletId: oid(row.age), address: `wallet-${row.age}`, eid: Long.fromNumber(idx + 1),
+      wid: idx + 1, active: false, recycledAt: at(0.2), ...row.evidence,
+    }));
+    const metadata = new Map(rows.map((row, i) => [historyRows[i].address, { ...row, history: historyRows[i] }]));
+    const noSecret = ({ projection }) => assert.equal(Object.hasOwn(projection, "privateKey"), false);
+    const scannedOrder = [];
+    let closed = false;
+    const collections = {
+      histories: { find(filter, options) {
+        noSecret(options);
+        assert.deepEqual(filter.sourceExecuteWalletId, { $type: "objectId", $gte: oid(10) });
+        assert.equal(filter.active, false);
+        assert.deepEqual(filter.reusedByEid, { $exists: false });
+        assert.deepEqual(filter.$or, [{ reuseCount: { $lt: 1 } }, { reuseCount: { $exists: false } }]);
+        return { sort(sortOrder) {
+          assert.deepEqual(sortOrder, { sourceExecuteWalletId: -1, _id: -1 });
+          return {
+            async *[Symbol.asyncIterator]() {
+              const sorted = historyRows.filter(({ sourceExecuteWalletId }) => sourceExecuteWalletId.toHexString() >= filter.sourceExecuteWalletId.$gte.toHexString())
+                .sort((a, b) => b.sourceExecuteWalletId.toHexString().localeCompare(a.sourceExecuteWalletId.toHexString()));
+              yield* sorted;
+            },
+            async close() { closed = true; },
+          };
+        } };
+      } },
+      wallets: { async findOne(filter, options) {
+        noSecret(options);
+        const entry = metadata.get(filter.address);
+        const { sourceExecuteWalletId: _id, address, eid, wid } = entry.history;
+        assert.deepEqual(filter, { _id, address, eid, wid });
+        scannedOrder.push(entry.age);
+        if (entry.mismatch) return null;
+        return { ...filter, isActive: entry.isActive === true, createTime: at(entry.age) };
+      } },
+      pool: { async findOne(filter, options) { noSecret(options); return null; } },
+    };
+    const result = await dryRunRecoveredHistory({ collections, now, apply: true, lookupTrade: async ({ address, start, end }) => {
+      const entry = metadata.get(address);
+      assert.deepEqual(start, at(entry.age));
+      assert.deepEqual(end, at(0.2));
+      return entry.result;
+    } });
+    assert.deepEqual(scannedOrder, [2, 3, 4, 5, 6, 6.5, 7, 8, 9, 10]);
+    assert.equal(closed, true);
+    assert.deepEqual(result, {
+      scanned: 10, skipped: 1, canonicalMismatch: 1, canonicalIneligible: 1, invalidTradeWindow: 0,
+      tradeFound: 3, tradeNotFound: 3, tradeIncomplete: 1, rpcErrors: 0,
+      noWindowSignatures: 1, onlyFailedSignatures: 1, noRecognizedSwap: 1, unclassifiedNotFound: 0,
+      historyEvidenceConflict: 1, historyWouldUpdate: 2, historyWouldUpdateOldEnough: 1,
+      walletIdCutoff: at(10).toISOString(), tradeCutoff: at(5).toISOString(),
+    });
+  });
+
+  it("refuses writes and other audit modes before attempting a DB connection", () => {
+    const script = require.resolve("../../../scripts/backfill-execute-wallets");
+    for (const [flag, message] of [["--apply", /cannot be combined with --apply/], ["--diagnose-reuse", /Use only one/]]) {
+      const result = spawnSync(process.execPath, [script, "--config", "prod", "--history-only", flag], { encoding: "utf8", timeout: 4000 });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, message);
+      assert.equal(result.stdout, "");
+    }
+  });
+});
+
 describe("execute wallet one-time backfill", () => {
   it("scans the last ten days by descending ObjectId, skips completed rows and cannot write in dry-run", async () => {
     const wallet = (age) => ({ _id: oid(age), address: String(age), eid: 1, wid: age });
@@ -276,6 +352,26 @@ describe("execute wallet one-time backfill", () => {
     };
     assert.deepEqual(await findLatestTrade(options), trade);
     options.connection.getParsedTransactions = async () => [null, transaction("sell")];
+    assert.deepEqual(await findLatestTrade(options), { status: "incomplete" });
+  });
+
+  it("distinguishes empty windows, failed signatures and successful non-swap instructions", async () => {
+    const blockTime = at(4).getTime() / 1000;
+    const options = {
+      address, start: at(8), end: at(3), rpc: (call) => call(),
+      connection: {
+        async getSignaturesForAddress() { return []; },
+        async getParsedTransactions() { throw new Error("unexpected transaction lookup"); },
+      },
+    };
+    assert.deepEqual(await findLatestTrade(options), { status: "not_found", reason: "no_window_signatures" });
+    options.connection.getSignaturesForAddress = async () => [{ signature: "failed", blockTime, err: { code: 1 } }];
+    assert.deepEqual(await findLatestTrade(options), { status: "not_found", reason: "only_failed_signatures" });
+    options.connection.getSignaturesForAddress = async () => [{ signature: "cashback", blockTime, err: null }];
+    options.connection.getParsedTransactions = async () => [transaction("claim_cashback", { signature: "cashback" })];
+    assert.deepEqual(await findLatestTrade(options), { status: "not_found", reason: "no_recognized_swap" });
+    options.connection.getSignaturesForAddress = async () => [{ signature: "cashback", blockTime: null, err: null }];
+    options.connection.getParsedTransactions = async () => [{ ...transaction("claim_cashback", { signature: "cashback" }), blockTime: null }];
     assert.deepEqual(await findLatestTrade(options), { status: "incomplete" });
   });
 
