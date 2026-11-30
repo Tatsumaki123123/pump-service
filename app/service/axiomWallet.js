@@ -236,10 +236,10 @@ class AxiomWalletService extends Service {
     const [wallets, walletHistory] = await Promise.all([
       this.ctx.model.ExecuteWallet.find(
         {
-          eid: { $in: eids },
+          $or: [{ eid: { $in: eids } }, { reusedFromEid: { $in: eids } }],
           address: { $exists: true, $ne: "" },
         },
-        { address: 1, eid: 1, isActive: 1 },
+        { address: 1, eid: 1, isActive: 1, reusedFromEid: 1 },
       ).lean(),
       this.ctx.model.ExecuteWalletHistory.find(
         {
@@ -249,9 +249,13 @@ class AxiomWalletService extends Service {
         { address: 1, eid: 1 },
       ).lean(),
     ]);
+    const requestedEids = new Set(eids.map(String));
     const byBatchAndAddress = new Map();
-    for (const wallet of [...walletHistory.map((item) => ({ ...item, isActive: false })), ...wallets]) {
-      byBatchAndAddress.set(`${wallet.eid}:${wallet.address}`, wallet);
+    const add = (wallet) => byBatchAndAddress.set(`${wallet.eid}:${wallet.address}`, wallet);
+    for (const wallet of walletHistory) add({ ...wallet, isActive: false });
+    for (const { _id, address, eid, isActive, reusedFromEid } of wallets) {
+      if (requestedEids.has(String(reusedFromEid))) add({ _id, address, eid: reusedFromEid, isActive: false });
+      if (requestedEids.has(String(eid))) add({ _id, address, eid, isActive });
     }
     return [...byBatchAndAddress.values()];
   }

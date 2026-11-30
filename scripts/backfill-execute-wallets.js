@@ -6,13 +6,17 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { mongo: { Long, MongoClient, ObjectId } } = require("mongoose");
 const { Connection } = require("@solana/web3.js");
 const { findLatestTrade, isConfirmedSwap } = require("../app/utils/solanaRpc");
+const {
+  DEFAULT_WALLET_REUSE_BEFORE_DAYS: DEFAULT_REUSE_DAYS, WALLET_REUSE_TRADE_EVIDENCE,
+  WALLET_REUSE_BATCH_FIELDS, WALLET_REUSE_POOL_FIELDS, getWalletReuseCriteria,
+  hasWalletReuseEvidence, getWalletReuseBatchRejection, matchesWalletReusePool,
+} = require("../app/utils/utils");
 
 const ONE_DAY = 24 * 60 * 60 * 1000;
 const TEN_DAYS = 10 * ONE_DAY;
-const DEFAULT_REUSE_DAYS = 5;
 const TRADE_FIELDS = ["lastTradeAt", "lastTradeSignature"];
 const POSITION_FIELDS = ["address", "eid", "wid", "line", "isActive", "active", "reusedFromEid", "reusedByEid", "recycledAt"];
-const WALLET_FIELDS = { address: 1, eid: 1, wid: 1, isActive: 1, createTime: 1, reusedFromEid: 1, hasTransaction: 1, lastTradeAt: 1, lastTradeSignature: 1 };
+const WALLET_FIELDS = { address: 1, eid: 1, wid: 1, isActive: 1, createTime: 1, reusedFromEid: 1, hasTransaction: 1, lastTradeAt: 1, lastTradeSignature: 1, recycledAt: 1 };
 const HISTORY_FIELDS = { ...WALLET_FIELDS, line: 1, active: 1, recycledAt: 1, reusedByEid: 1 };
 const HISTORY_SCAN_FIELDS = { ...HISTORY_FIELDS, sourceExecuteWalletId: 1 };
 const NOT_FOUND_TALLIES = new Map([
@@ -78,7 +82,7 @@ async function readTradeWindow({ wallet, history, pool, readOptions }) {
   const createdAt = [wallet.createTime, poolRow?.useTime, history?.createTime, wallet.reusedFromEid == null ? wallet._id.getTimestamp() : null].find(isDate);
   const poolEnd = poolRow?.status === "ended" && (!history || poolRow.useLine === history.line || history.line == null)
     ? poolRow.endTime : null;
-  const recycledAt = [history?.recycledAt, poolEnd].find((value) => isDate(value) && (!createdAt || value >= createdAt));
+  const recycledAt = [wallet.recycledAt, history?.recycledAt, poolEnd].find((value) => isDate(value) && (!createdAt || value >= createdAt));
   return { createdAt, recycledAt };
 }
 
@@ -309,39 +313,55 @@ async function auditLegacyPool({ pool, wallets, histories, batches, asOf = new D
   return { asOf: asOf.toISOString(), cutoff: cutoff.toISOString(), walletIdCutoff: walletCutoff.getTimestamp().toISOString(), ...counts };
 }
 
-async function diagnoseReuse({ histories, pool, asOf = new Date() }) {
-  // asOf changes the five-day cutoff only; the documents are read from the live database.
-  const cutoff = new Date(asOf.getTime() - DEFAULT_REUSE_DAYS * ONE_DAY);
+async function diagnoseReuse({ wallets, pool, batches, line, asOf = new Date() }) {
+  // asOf is the reference clock for eligibility, not a snapshot of the database.
   const options = { readPreference: "primary", maxTimeMS: 5000 };
-  const inactive = { active: false };
-  const withDate = { ...inactive, recycledAt: { $type: "date" } };
-  const traded = { ...withDate, hasTransaction: true };
-  const withTradeEvidence = {
-    ...traded,
-    lastTradeAt: { $type: "date" },
-    lastTradeSignature: { $type: "string", $gt: "" },
-    $expr: { $lte: ["$lastTradeAt", "$recycledAt"] },
+  const target = line == null ? null : await batches.findOne({ line, active: true }, {
+    ...options, projection: { eid: 1, bossAddress: 1, walletsExist: 1 },
+  });
+  if (line != null && !isPositiveId(target?.eid)) throw new Error(`No active batch found for target line ${line}`);
+  const criteria = getWalletReuseCriteria(asOf, target?.eid);
+  const { filter, cutoff } = criteria;
+  const inactive = { isActive: false, eid: filter.eid };
+  const traded = { ...inactive, hasTransaction: true };
+  const withTradeEvidence = { ...traded, ...WALLET_REUSE_TRADE_EVIDENCE };
+  const stats = {
+    inactive: await wallets.countDocuments(inactive, options),
+    traded: await wallets.countDocuments(traded, options),
+    withTradeEvidence: await wallets.countDocuments(withTradeEvidence, options),
+    lastTradeOldEnough: await wallets.countDocuments({ ...withTradeEvidence, lastTradeAt: filter.lastTradeAt }, options),
+    walletMatched: 0, invalidTradeEvidence: 0, bossAddress: 0, sourceBatchMismatch: 0,
+    legacyBatchNotRetired: 0, poolMismatch: 0, withRecycleDate: 0, legacyWithoutRecycleDate: 0, metadataEligible: 0,
   };
-  const oldEnough = { ...withTradeEvidence, lastTradeAt: { $type: "date", $lte: cutoff } };
-  const unclaimed = { ...oldEnough, reusedByEid: { $exists: false } };
-  const eligible = { ...unclaimed, $or: [{ reuseCount: { $lt: 1 } }, { reuseCount: { $exists: false } }] };
+  const cursor = wallets.find(filter, {
+    ...options, batchSize: 50,
+    projection: { address: 1, eid: 1, walletAddressId: 1, recycledAt: 1, lastTradeAt: 1, lastTradeSignature: 1 },
+  });
+  const sourceBatches = new Map();
+  try {
+    for await (const wallet of cursor) {
+      stats.walletMatched++;
+      if (!hasWalletReuseEvidence(wallet, asOf, criteria)) { stats.invalidTradeEvidence++; continue; }
+      const key = String(wallet.eid);
+      if (!sourceBatches.has(key)) {
+        sourceBatches.set(key, await batches.findOne({ eid: wallet.eid }, { ...options, projection: WALLET_REUSE_BATCH_FIELDS }));
+      }
+      const batch = sourceBatches.get(key);
+      const batchRejection = getWalletReuseBatchRejection(wallet, batch, target?.bossAddress);
+      if (batchRejection) { stats[batchRejection]++; continue; }
+      const poolRow = await pool.findOne({ address: wallet.address }, { ...options, projection: WALLET_REUSE_POOL_FIELDS });
+      if (!matchesWalletReusePool(wallet, poolRow, batch.line, asOf)) { stats.poolMismatch++; continue; }
+      stats[Object.hasOwn(wallet, "recycledAt") ? "withRecycleDate" : "legacyWithoutRecycleDate"]++;
+      stats.metadataEligible++;
+    }
+  } finally {
+    await cursor.close();
+  }
   return {
-    asOf: asOf.toISOString(),
-    cutoff: cutoff.toISOString(),
-    history: {
-      total: await histories.countDocuments({}, options),
-      inactive: await histories.countDocuments(inactive, options),
-      withRecycleDate: await histories.countDocuments(withDate, options),
-      traded: await histories.countDocuments(traded, options),
-      withTradeEvidence: await histories.countDocuments(withTradeEvidence, options),
-      lastTradeOldEnough: await histories.countDocuments(oldEnough, options),
-      unclaimed: await histories.countDocuments(unclaimed, options),
-      eligible: await histories.countDocuments(eligible, options),
-    },
-    pool: {
-      ended: await pool.countDocuments({ status: "ended" }, options),
-      endedOldEnough: await pool.countDocuments({ status: "ended", endTime: { $type: "date", $lte: cutoff } }, options),
-    },
+    asOf: asOf.toISOString(), cutoff: cutoff.toISOString(),
+    ...(target && { targetLine: line, targetEid: String(target.eid), targetWalletsExist: target.walletsExist === true }),
+    wallet: stats,
+    pool: { ended: await pool.countDocuments({ status: "ended" }, options) },
   };
 }
 
@@ -351,11 +371,11 @@ async function main() {
     config: { type: "string", default: "prod" },
     limit: { type: "string" }, "rpc-rps": { type: "string" },
     "diagnose-reuse": { type: "boolean" }, "audit-legacy-pool": { type: "boolean" },
-    "history-only": { type: "boolean" }, "as-of": { type: "string" },
+    "history-only": { type: "boolean" }, "as-of": { type: "string" }, line: { type: "string" },
   } });
   if (values.help) {
     console.log("node scripts/backfill-execute-wallets.js [--limit 100] [--apply] [--config prod|local] [--rpc-rps 8]");
-    console.log("node scripts/backfill-execute-wallets.js --diagnose-reuse [--config prod|local] [--as-of ISO-8601-with-timezone]");
+    console.log("node scripts/backfill-execute-wallets.js --diagnose-reuse [--config prod|local] [--line 10001] [--as-of ISO-8601-with-timezone]");
     console.log("node scripts/backfill-execute-wallets.js --audit-legacy-pool [--config prod|local] [--as-of ISO-8601-with-timezone]");
     console.log("node scripts/backfill-execute-wallets.js --history-only [--config prod|local] [--limit 100] [--rpc-rps 8]");
     return;
@@ -370,6 +390,10 @@ async function main() {
   if (historyOnly && values.apply) throw new Error("--history-only cannot be combined with --apply");
   if (readOnlyCheck && (values.apply || values.limit !== undefined || values["rpc-rps"] !== undefined)) {
     throw new Error(`--${readOnlyCheck} cannot be combined with --apply, --limit or --rpc-rps`);
+  }
+  const line = values.line === undefined ? undefined : Number(values.line);
+  if (line !== undefined && (!diagnose || !/^\d+$/.test(values.line) || !Number.isSafeInteger(line) || line < 1)) {
+    throw new Error("--line requires --diagnose-reuse and a positive integer");
   }
   const referenceTime = values["as-of"];
   let asOf;
@@ -405,12 +429,12 @@ async function main() {
     const wallets = db.collection("executewallets", { promoteLongs: false });
     const histories = db.collection("executewallethistories", { promoteLongs: false });
     const pool = db.collection("executewalletaddresses", { promoteLongs: false });
+    const batches = db.collection("executedatas", { promoteLongs: false });
     if (diagnose) {
-      console.log(JSON.stringify(await diagnoseReuse({ histories, pool, asOf }), null, 2));
+      console.log(JSON.stringify(await diagnoseReuse({ wallets, pool, batches, line, asOf }), null, 2));
       return;
     }
     if (audit) {
-      const batches = db.collection("executedatas", { promoteLongs: false });
       console.log(JSON.stringify(await auditLegacyPool({ pool, wallets, histories, batches, asOf }), null, 2));
       return;
     }

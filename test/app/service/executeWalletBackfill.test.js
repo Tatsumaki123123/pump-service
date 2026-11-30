@@ -69,48 +69,70 @@ function mockCollections(walletRows, historyRows = [], poolRows = []) {
 }
 
 describe("execute wallet reuse diagnostics", () => {
-  it("counts the progressively eligible cross-line histories and old ended pool rows without fetching wallet records", async () => {
-    const inactive = { active: false };
-    const withDate = { ...inactive, recycledAt: { $type: "date" } };
-    const traded = { ...withDate, hasTransaction: true };
-    const withTradeEvidence = {
-      ...traded,
-      lastTradeAt: { $type: "date" },
-      lastTradeSignature: { $type: "string", $gt: "" },
-      $expr: { $lte: ["$lastTradeAt", "$recycledAt"] },
-    };
+  it("diagnoses main-wallet eligibility by target batch, using only read-only metadata", async () => {
+    const targetEid = Long.fromNumber(20);
+    const inactive = { isActive: false, eid: { $gt: 0, $ne: targetEid } };
+    const traded = { ...inactive, hasTransaction: true };
+    const withTradeEvidence = { ...traded, lastTradeAt: { $type: "date" }, lastTradeSignature: { $type: "string", $gt: "" } };
     const oldEnough = { ...withTradeEvidence, lastTradeAt: { $type: "date", $lte: at(5) } };
-    const unclaimed = { ...oldEnough, reusedByEid: { $exists: false } };
-    const historySteps = [
-      [{}, 50],
-      [inactive, 42],
-      [withDate, 39],
-      [traded, 26],
-      [withTradeEvidence, 15],
-      [oldEnough, 11],
-      [unclaimed, 8],
-      [{ ...unclaimed, $or: [{ reuseCount: { $lt: 1 } }, { reuseCount: { $exists: false } }] }, 3],
-    ];
-    const poolSteps = [
-      [{ status: "ended" }, 40],
-      [{ status: "ended", endTime: { $type: "date", $lte: at(5) } }, 29],
-    ];
-    function countOnly(steps) {
-      return { countDocuments: async (filter, options) => {
-        const [expectedFilter, count] = steps.shift();
-        assert.deepEqual(filter, expectedFilter);
-        assert.deepEqual(options, { readPreference: "primary", maxTimeMS: 5000 });
+    const counts = [[inactive, 42], [traded, 26], [withTradeEvidence, 15], [oldEnough, 11]];
+    const readOnly = (options) => {
+      assert.equal(options.readPreference, "primary");
+      assert.equal(options.maxTimeMS, 5000);
+      assert.equal(Object.hasOwn(options.projection ?? {}, "privateKey"), false);
+    };
+    const wallet = (address, eid, patch = {}) => ({ address, eid: Long.fromNumber(eid), lastTradeAt: at(5), lastTradeSignature: "saved", ...patch });
+    const rows = [wallet("recorded", 7, { recycledAt: now }), wallet("legacy", 7), wallet("active-source", 8),
+      wallet("invalid-recycle", 7, { recycledAt: null }), wallet("missing-source", 9), wallet("wrong-pool", 7), wallet("boss", 7)];
+    let closed = false;
+    const calls = [];
+    const wallets = {
+      async countDocuments(filter, options) {
+        readOnly(options);
+        const [expected, count] = counts.shift();
+        assert.deepEqual(expected, filter);
         return count;
-      } };
-    }
-    const summary = await diagnoseReuse({ histories: countOnly(historySteps), pool: countOnly(poolSteps), asOf: now });
+      },
+      find(filter, options) {
+        readOnly(options);
+        assert.deepEqual(filter, { ...oldEnough, reusedFromEid: { $exists: false }, reusedFromWid: { $exists: false },
+          $or: [{ reuseCount: 0 }, { reuseCount: { $exists: false } }] });
+        return { async *[Symbol.asyncIterator]() { yield* rows; }, async close() { closed = true; } };
+      },
+    };
+    const batches = { async findOne(filter, options) {
+      readOnly(options);
+      calls.push(filter);
+      if (filter.line === 10001) return { eid: targetEid, bossAddress: "boss" };
+      if (String(filter.eid) === "7") return { line: 10002, active: false };
+      if (String(filter.eid) === "8") return { line: 10003, active: true };
+      return null;
+    } };
+    const pool = {
+      async countDocuments(filter, options) { readOnly(options); assert.deepEqual(filter, { status: "ended" }); return 40; },
+      async findOne({ address }, options) {
+        readOnly(options);
+        if (address === "wrong-pool") return { status: "ended", useLine: 9, useEid: Long.fromNumber(7), endTime: now };
+        return null;
+      },
+    };
+    const summary = await diagnoseReuse({ wallets, batches, pool, line: 10001, asOf: now });
     assert.deepEqual(summary, {
-      asOf: now.toISOString(),
-      cutoff: at(5).toISOString(),
-      history: { total: 50, inactive: 42, withRecycleDate: 39, traded: 26, withTradeEvidence: 15, lastTradeOldEnough: 11, unclaimed: 8, eligible: 3 },
-      pool: { ended: 40, endedOldEnough: 29 },
+      asOf: now.toISOString(), cutoff: at(5).toISOString(), targetLine: 10001, targetEid: "20", targetWalletsExist: false,
+      wallet: { inactive: 42, traded: 26, withTradeEvidence: 15, lastTradeOldEnough: 11, walletMatched: 7,
+        invalidTradeEvidence: 1, bossAddress: 1, sourceBatchMismatch: 1, legacyBatchNotRetired: 1, poolMismatch: 1,
+        withRecycleDate: 1, legacyWithoutRecycleDate: 1, metadataEligible: 2 },
+      pool: { ended: 40 },
     });
-    assert.equal(historySteps.length + poolSteps.length, 0);
+    assert.deepEqual(calls.map((filter) => filter.line ?? String(filter.eid)), [10001, "7", "8", "9"]);
+    assert.equal(counts.length, 0);
+    assert.equal(closed, true);
+  });
+
+  it("rejects writes in diagnose mode before a database connection is opened", () => {
+    const result = spawnSync(process.execPath, ["scripts/backfill-execute-wallets.js", "--diagnose-reuse", "--line", "10001", "--apply"], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--diagnose-reuse cannot be combined with --apply/);
   });
 
   it("audits ended pool records without requiring the recovery date to be five days old", async () => {
@@ -246,6 +268,18 @@ describe("execute wallet recovered-history dry-run", () => {
 });
 
 describe("execute wallet one-time backfill", () => {
+  it("uses the main wallet recycle time as the trade window even when there is no legacy history", async () => {
+    const wallet = { _id: oid(9), address, eid: 4, createTime: at(9), recycledAt: at(1), isActive: false };
+    const { collections, writes } = mockCollections([wallet]);
+    const summary = await backfill({ collections, now, lookupTrade: async ({ start, end }) => {
+      assert.equal(start, wallet.createTime);
+      assert.equal(end, wallet.recycledAt);
+      return trade;
+    } });
+    assert.equal(summary.withoutHistory, 1);
+    assert.equal(summary.toUpdate, 1);
+    assert.equal(writes.length, 0);
+  });
   it("scans the last ten days by descending ObjectId, skips completed rows and cannot write in dry-run", async () => {
     const wallet = (age) => ({ _id: oid(age), address: String(age), eid: 1, wid: age });
     const older = wallet(11);

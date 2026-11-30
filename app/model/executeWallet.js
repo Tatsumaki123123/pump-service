@@ -18,6 +18,7 @@ module.exports = (app) => {
       lastTradeSignature: { type: String },
       reuseCount: { type: Number, default: 0 },
       createTime: { type: Date, default: Date.now },
+      recycledAt: { type: Date },
       reusedFromEid: {
         type: Schema.Types.BigInt,
         get: (value) => (value == null ? value : Number(value)),
@@ -28,6 +29,8 @@ module.exports = (app) => {
   );
 
   WalletSchema.index({ eid: 1 });
+  WalletSchema.index({ reusedFromEid: 1 }, { sparse: true });
+  WalletSchema.index({ isActive: 1, hasTransaction: 1, lastTradeAt: 1 });
 
   return mongoose.model("ExecuteWallet", WalletSchema);
 };

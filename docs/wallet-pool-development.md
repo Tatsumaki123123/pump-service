@@ -128,16 +128,9 @@
 
 ## 6. boss 回收与状态结束
 
-在 `recycleSol(line)` 中，当前批次钱包全部回收成功后，找到 `walletAddressId` 非空的执行钱包，并把对应维护记录更新为：
+`recycleSol(line)` 逐个处理当前批次的活动钱包。对每个钱包，先归集并核对余额，再按地址写入或更新维护记录（`status=ended`、`endTime`、原批次和线路），最后在 `ExecuteWallet` 同一次更新写入 `isActive=false`、`recycledAt`、`walletAddressId` 和可核验的买卖证据。没有旧维护记录的地址也按此处理，不再新增 `ExecuteWalletHistory` 行。
 
-```text
-status = ended
-endTime = now
-```
-
-只有全部旧地址都成功回收后才整体结束。任一钱包转账失败或结果未知，旧地址继续保持 `in_use`，以免被误当成可用地址。回收重试应能识别已成功的地址，避免重复发送或重复改状态。
-
-新建模式钱包没有维护表关联，不受状态更新影响。地址变为 `ended` 后，默认列表和 `addressPool` 的新批次选择都不再返回它；显式按 `status=ended` 查询仍可查阅。当前批次对零余额地址重新补款成功后，该地址恢复 `in_use` 并重新出现在默认列表。
+转账失败、结果未知或仍有资产时不将对应钱包标记为已回收；重试跳过主表已停用的钱包。`ended` 不出现在默认列表，也不能作为 `addressPool` 领取来源，只有 `lineHistory` 可进一步按主表条件判断是否复用。
 
 ## 7. 安全与并发要求
 
@@ -150,10 +143,9 @@ endTime = now
 
 ## 8. 兼容与迁移
 
-- 不迁移已有 `ExecuteWallet` 到地址维护表；维护表仅管理新预生成的旧地址。
-- 新增字段为可选，已有执行钱包读取逻辑兼容无 `walletAddressId` 的记录。
+- 不批量迁移已有 `ExecuteWallet`；缺少 `walletAddressId` 时仍按地址核对维护记录，只有确实无记录时才按非地址池钱包处理。
 - `generateWallets` 不传 `walletSource` 时默认为 `new`；自动任务继续走默认逻辑。客户端须移除 `isOld` 和 `reuseLineWallets`，旧字段存在即拒绝请求。
-- 公共地址池不会将已结束的地址分配给其他批次；同一批次可以重新补款启用，结束后保留维护记录，不物理删除。跨线路历史复用走独立的 `lineHistory` 来源，不从 `unused` 地址池领取。默认等待期从最后一次已核验的成功买卖算，回收状态和余额仍单独检查，最多复用一次。
+- 跨线路历史复用走独立的 `lineHistory`，以 `ExecuteWallet` 为依据，不依赖旧历史集合。旧钱包缺 `recycledAt` 时，必须明确停用且来源批次已退役；缺 `wid` 可在分配时重新编号。默认等待期从最后一次已核验的成功买卖算，另查余额和归属，最多复用一次。旧历史数据保留，批次查询同时兼容旧历史与主表的 `reusedFromEid`。
 
 ## 9. 验收标准
 

@@ -191,7 +191,9 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 
 - `new`：按 `walletConfig` 生成并写入同样数量的 `ExecuteWallet`，现有 `keypair.json` 导出行为不变。
 - `addressPool`：从公共预生成地址池领取足量的 `unused` 地址。
-- `lineHistory`：从所有线路跨线路复用，旧批次优先。钱包必须确认回收、余额符合要求且未复用过；默认要求最后一次已核验的成功买卖距今至少 5 天，回收本身不用等 5 天。`reuseBeforeDays` 按 `lastTradeAt` 计算，带时区的 `reuseBeforeTime` 要求 `lastTradeAt` 严格早于指定时刻，`reuseBeforeEid` 则用 `eid` 的独占上界替代时间门槛；三选一，所有模式仍须有买卖时间和签名。缺少交易证据需先回填，不能用回收时间或 `hasTransaction` 代替。地址不足直接报错，不切换来源。领取时保留原批次历史，并将钱包及关联地址池记录绑定到目标批次。
+- `lineHistory`：直接从 `ExecuteWallet` 按旧批次优先跨线路选择，不要求存在 `ExecuteWalletHistory`。钱包须明确停用、未复用过，有最后一次已核验的成功买卖时间和签名，还要校验密钥、链上余额和关联地址池归属。存在 `recycledAt` 时，它必须是有效且不晚于当前的时间，最后买卖不得晚于它；旧记录没有该字段时，仅允许来源批次已退役（`active=false`，非待启用，`bossStatus=retired` 或旧记录没有该字段）。缺少 `wid` 不挡复用，分配时按目标批次重新编号。
+- 默认按 `lastTradeAt` 要求最后成功买卖已满 5 天，回收本身不用等 5 天。`reuseBeforeDays` 按天数计算（含边界），带时区的 `reuseBeforeTime` 要求交易严格早于指定时刻，`reuseBeforeEid` 用独占的 `eid` 上界替代等待期；三选一。缺交易证据不能用回收时间或单独的 `hasTransaction` 代替。地址不足直接报错，不切换来源。
+- 领取时条件更新主表和关联地址池的归属，并记录 `reusedFromEid` 和 `reuseCount=1`；已复用过的地址不再参与历史分配。转账结果不明时保留分配，先对账再重试。已有历史记录保留，批次查询也可从主表 `reusedFromEid` 找回原批次。
 - 从 boss 向本批次选定的钱包转入对应的 `transferAmount`。
 
 **批次已有钱包：**
@@ -202,11 +204,11 @@ Boss 生命周期的余额、状态、链头查询及其转账 RPC 调用增加�
 
 转账完成后，更新当前 `ExecuteData.walletsExist=true`。后续 `getWallets(line)` 默认只返回当前 `eid` 且 `isActive=true` 的钱包，结束回收时使用该查询；`getWallets(line, true)` 可查询当前批次的全部钱包。
 
-回收成功后，系统尝试核验并记录本批次最后一次已最终确认的买卖。RPC 超时、结果缺失或最新买卖尚未最终确认时，仍记录回收，但钱包暂不可复用。
+回收并确认余额符合要求后，将 `isActive=false`、`recycledAt`、`walletAddressId` 和能取得的最新已核验买卖证据写到主表，不新增历史行。RPC 超时、结果缺失或最新买卖尚未最终确认时，仍记录回收，但不沿用可能已过期的证据，钱包暂不可复用。
 
-- `node scripts/backfill-execute-wallets.js --config prod --diagnose-reuse`：只查数据库，按复用条件逐步统计。
-- `node scripts/backfill-execute-wallets.js --config prod --history-only`：只读核验已回收、未领取且未超过复用次数的历史；仍按规范钱包 `_id` 倒序、只查最近 10 天，也可加 `--limit`。`noWindowSignatures`、`onlyFailedSignatures` 和 `noRecognizedSwap` 分别表示交易窗口内未返回签名、只有失败签名、存在成功链上交易却没有识别到该钱包的买卖。`historyWouldUpdateOldEnough` 是预计能补交易证据且最近买卖已满 5 天的历史条数，不包含分配前的地址池、私钥及余额校验。此模式不能与 `--apply` 同用。
-- `node scripts/backfill-execute-wallets.js --config prod --limit 100`：按规范钱包 `_id` 抽样试跑；不加 `--apply` 不写库，且不补建缺失的历史记录。旧地址池另用 `--audit-legacy-pool` 查数据库关联。
+- `node scripts/backfill-execute-wallets.js --config prod --diagnose-reuse --line 10001`：按默认 5 天规则只读统计；`--line` 选报，用于排除目标活动批次及其 boss，不限制来源线路。`wallet.walletMatched` 是主表预筛结果，`wallet.metadataEligible` 是再通过来源批次、回收标记及地址池归属后的数量；不读取私钥、不查链、不拨款，不能当作接口实际 `found`。
+- `node scripts/backfill-execute-wallets.js --config prod --history-only`：只读审计旧历史集合，不是复用前置步骤。按主记录 `_id` 倒序、只查最近 10 天，也可加 `--limit`。`noWindowSignatures`、`onlyFailedSignatures` 和 `noRecognizedSwap` 分别表示交易窗口内未返回签名、只有失败签名、存在成功链上交易却没有识别到该钱包的买卖。此模式不能与 `--apply` 同用。
+- `node scripts/backfill-execute-wallets.js --config prod --limit 100`：按主记录 `_id` 抽样试跑，仅补缺失的创建和交易字段及已关联旧历史的缺失字段；不加 `--apply` 不写库，也不补建历史。旧地址池另用 `--audit-legacy-pool` 查数据库关联。
 
 ### 3.4 获取待选代币：`executeToken.getTokenList`
 

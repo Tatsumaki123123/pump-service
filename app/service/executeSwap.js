@@ -39,7 +39,10 @@ const {
   TOKEN_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
 } = require("@solana/spl-token");
-const { sleep, retryAsync } = require("../utils/utils");
+const {
+  sleep, retryAsync, getWalletReuseCriteria, hasWalletReuseEvidence, getWalletReuseBatchRejection,
+  matchesWalletReusePool, WALLET_REUSE_BATCH_FIELDS, WALLET_REUSE_POOL_FIELDS,
+} = require("../utils/utils");
 const { getRaydiumCpmmPoolId } = require("../utils/raydium");
 const { findLatestTrade } = require("../utils/solanaRpc");
 
@@ -89,7 +92,6 @@ const BOSS_LOCK_TTL_MS = 2 * 60 * 1000;
 const BOSS_LOCK_RENEW_MS = 30 * 1000;
 const BOSS_LOCK_WAIT_MS = 30 * 1000;
 const EXECUTE_EID_SEQUENCE_ID = "execute-data-eid";
-const DEFAULT_WALLET_REUSE_BEFORE_DAYS = 5;
 
 class ExecuteSwap extends Service {
   constructor(props) {
@@ -628,299 +630,148 @@ class ExecuteSwap extends Service {
   }
 
   async generateWalletsFromLineHistory(executeData, boss, amounts, assertLock, reuseOptions = {}) {
-    const { ExecuteWallet, ExecuteWalletHistory, ExecuteWalletAddress, ExecuteData } = this.ctx.model;
+    const { ExecuteWallet, ExecuteWalletAddress, ExecuteData } = this.ctx.model;
     const { line, eid } = executeData;
-    const historyFilter = {
-      active: false,
-      recycledAt: { $type: "date" },
-      lastTradeAt: { $type: "date" },
-      lastTradeSignature: { $type: "string", $gt: "" },
-      $expr: { $lte: ["$lastTradeAt", "$recycledAt"] },
-      reusedByEid: { $exists: false },
-    };
-    const reuseBeforeDays = reuseOptions.reuseBeforeTime != null || reuseOptions.reuseBeforeEid != null
-      ? null
-      : (reuseOptions.reuseBeforeDays ?? DEFAULT_WALLET_REUSE_BEFORE_DAYS);
-    if (reuseBeforeDays != null) {
-      const cutoffDate = new Date(Date.now() - reuseBeforeDays * 24 * 60 * 60 * 1000);
-      historyFilter.lastTradeAt.$lte = cutoffDate;
-    }
-    if (reuseOptions.reuseBeforeTime != null) {
-      historyFilter.lastTradeAt.$lt = reuseOptions.reuseBeforeTime;
-    }
-    if (reuseOptions.reuseBeforeEid != null) {
-      historyFilter.eid = { $lt: reuseOptions.reuseBeforeEid };
-    }
-    const { $lte: inclusiveTradeCutoff, $lt: exclusiveTradeCutoff } = historyFilter.lastTradeAt;
-    const unusedReuseCount = [
-      { reuseCount: { $lt: 1 } },
-      { reuseCount: { $exists: false } },
-    ];
-    historyFilter.hasTransaction = true;
-    historyFilter.$or = unusedReuseCount;
-    const sourceWalletFilter = (history) => ({
-      _id: history.sourceExecuteWalletId,
-      address: history.address,
-      eid: history.eid,
-      wid: history.wid,
-      isActive: false,
-      $or: unusedReuseCount,
-    });
-    const sourcePoolFilter = (history) => ({
-      _id: history.walletAddressId,
-      address: history.address,
-      status: "ended",
-      useLine: history.line,
-      useEid: history.eid,
-    });
-    const histories = ExecuteWalletHistory.find(historyFilter)
-      .sort({ eid: 1, recycledAt: 1, wid: 1, _id: 1 })
-      .read("primary")
-      .lean()
-      .cursor({ batchSize: 50 });
+    const now = new Date();
+    const criteria = getWalletReuseCriteria(now, eid, reuseOptions);
+    const { filter: walletFilter, days, cutoff, exclusiveCutoff } = criteria;
+    const readBatch = (sourceEid) => ExecuteData.findOne({ eid: sourceEid }, WALLET_REUSE_BATCH_FIELDS).read("primary").lean();
+    const readPool = (address) => ExecuteWalletAddress.findOne({ address }, WALLET_REUSE_POOL_FIELDS).read("primary").lean();
+    const snapshot = (row, fields) => Object.fromEntries(fields.map((field) => [field,
+      Object.hasOwn(row, field) ? { $eq: row[field], $exists: true } : { $exists: false },
+    ]));
+    const walletFields = ["eid", "wid", "isActive", "createTime", "walletAddressId", "recycledAt", "hasTransaction", "lastTradeAt", "lastTradeSignature", "reuseCount", "reusedFromEid", "reusedFromWid"];
+    const poolFields = ["status", "useLine", "useEid", "useTime", "endTime"];
+    const poolSnapshot = (pool) => ({ _id: pool._id, address: pool.address, ...snapshot(pool, poolFields) });
+    const wallets = ExecuteWallet.find(walletFilter)
+      .sort({ eid: 1, lastTradeAt: 1, _id: 1 }).read("primary").lean().allowDiskUse(true).cursor({ batchSize: 50 });
     const candidates = [];
-    const selectedAddresses = new Set();
+    const batches = new Map();
     const bossAddress = boss.publicKey.toBase58();
-    const counts = { historyMatched: 0, invalidTradeEvidence: 0, missingWalletReferenceOrKey: 0, bossAddress: 0, duplicateAddress: 0, canonicalMismatch: 0, poolMismatch: 0, nonEmpty: 0 };
+    const counts = { walletMatched: 0, invalidTradeEvidence: 0, invalidKey: 0, bossAddress: 0, sourceBatchMismatch: 0, legacyBatchNotRetired: 0, poolMismatch: 0, nonEmpty: 0 };
     try {
-      for (let history = await histories.next(); history; history = await histories.next()) {
+      for (let wallet = await wallets.next(); wallet; wallet = await wallets.next()) {
         await assertLock();
-        counts.historyMatched++;
-        const { lastTradeAt, lastTradeSignature, recycledAt } = history;
-        if (!(lastTradeAt instanceof Date) || !(recycledAt instanceof Date) ||
-            !Number.isFinite(lastTradeAt.getTime()) || !Number.isFinite(recycledAt.getTime()) ||
-            lastTradeAt > recycledAt || (inclusiveTradeCutoff && lastTradeAt > inclusiveTradeCutoff) ||
-            (exclusiveTradeCutoff && lastTradeAt >= exclusiveTradeCutoff) ||
-            typeof lastTradeSignature !== "string" || !lastTradeSignature) {
+        counts.walletMatched++;
+        if (!hasWalletReuseEvidence(wallet, now, criteria)) {
           counts.invalidTradeEvidence++;
           continue;
         }
-        if (!history.sourceExecuteWalletId || !history.privateKey) {
-          counts.missingWalletReferenceOrKey++;
-          continue;
-        }
-        if (history.address === bossAddress) {
-          counts.bossAddress++;
-          continue;
-        }
-        if (selectedAddresses.has(history.address)) {
-          counts.duplicateAddress++;
-          continue;
-        }
-        if (!await ExecuteWallet.exists(sourceWalletFilter(history)).read("primary")) {
-          counts.canonicalMismatch++;
-          continue;
-        }
-        if (history.walletAddressId && !await ExecuteWalletAddress.exists(sourcePoolFilter(history)).read("primary")) {
-          counts.poolMismatch++;
-          continue;
-        }
-        const keypair = Keypair.fromSecretKey(bs58.decode(history.privateKey));
-        if (keypair.publicKey.toBase58() !== history.address) {
-          throw new Error(`Wallet ${history.address} private key does not match its address`);
-        }
-        if (!await this.isExecuteWalletEmpty(keypair.publicKey)) {
-          counts.nonEmpty++;
-          continue;
-        }
-        candidates.push(history);
-        selectedAddresses.add(history.address);
+        const batchKey = String(wallet.eid);
+        if (!batches.has(batchKey)) batches.set(batchKey, await readBatch(wallet.eid));
+        const batch = batches.get(batchKey);
+        const batchRejection = getWalletReuseBatchRejection(wallet, batch, bossAddress);
+        if (batchRejection) { counts[batchRejection]++; continue; }
+        // Check by address even if the legacy wallet has no walletAddressId.
+        const pool = await readPool(wallet.address);
+        if (!matchesWalletReusePool(wallet, pool, batch.line, now)) { counts.poolMismatch++; continue; }
+        let keypair;
+        try { keypair = Keypair.fromSecretKey(bs58.decode(wallet.privateKey)); } catch { /* Invalid legacy key. */ }
+        if (!keypair || keypair.publicKey.toBase58() !== wallet.address) { counts.invalidKey++; continue; }
+        if (!await this.isExecuteWalletEmpty(keypair.publicKey)) { counts.nonEmpty++; continue; }
+        candidates.push({ wallet, pool, sourceLine: batch.line });
         if (candidates.length === amounts.length) break;
       }
     } finally {
-      // A failed initial query may not have opened a driver cursor.
-      await histories.close().catch(() => {});
+      await wallets.close().catch(() => {});
     }
     if (candidates.length < amounts.length) {
       const cutoffDescription = reuseOptions.reuseBeforeEid != null
-        ? `eid < ${reuseOptions.reuseBeforeEid}`
-        : reuseOptions.reuseBeforeTime != null
-          ? `last successful swap before ${reuseOptions.reuseBeforeTime.toISOString()}`
-          : `last successful swap at least ${reuseBeforeDays} days ago`;
+        ? `eid < ${reuseOptions.reuseBeforeEid}` : exclusiveCutoff
+          ? `last successful swap before ${exclusiveCutoff.toISOString()}` : `last successful swap at least ${days} days ago`;
       this.ctx.logger?.warn("[wallet-reuse] " + JSON.stringify({
-        targetLine: line,
-        targetEid: String(eid),
-        cutoff: (inclusiveTradeCutoff ?? exclusiveTradeCutoff)?.toISOString(),
-        beforeEid: reuseOptions.reuseBeforeEid,
-        need: amounts.length,
-        found: candidates.length,
-        ...counts,
+        targetLine: line, targetEid: String(eid), cutoff: (exclusiveCutoff ?? cutoff).toISOString(),
+        beforeEid: reuseOptions.reuseBeforeEid, need: amounts.length, found: candidates.length, ...counts,
       }));
       throw new Error(`Not enough recycled wallets for line ${line} (${cutoffDescription}): need ${amounts.length}, found ${candidates.length}`);
     }
 
-    const now = new Date();
     const writeOptions = { writeConcern: { w: 1, j: true } };
-    const claimedHistories = [];
-    const assignedWallets = [];
-    const restoreClaim = async ({ history, wid, poolAttempted, walletAttempted }) => {
-      const restoreErrors = [];
-      if (walletAttempted) {
-        try {
-          const walletIdentity = { _id: history.sourceExecuteWalletId, address: history.address };
-          const walletRestore = await ExecuteWallet.updateOne(
-            { ...walletIdentity, eid, wid, isActive: true, reusedFromEid: history.eid, reusedFromWid: history.wid },
-            {
-              $set: {
-                eid: history.eid,
-                wid: history.wid,
-                isActive: false,
-                createTime: history.createTime,
-                privateKey: history.privateKey,
-                hasTransaction: Boolean(history.hasTransaction),
-                reuseCount: Number(history.reuseCount || 0),
-                ...(history.lastTradeAt ? { lastTradeAt: history.lastTradeAt } : {}),
-                ...(history.lastTradeSignature ? { lastTradeSignature: history.lastTradeSignature } : {}),
-                ...(history.walletAddressId ? { walletAddressId: history.walletAddressId } : {}),
-              },
-              $unset: {
-                reusedFromEid: 1,
-                reusedFromWid: 1,
-                ...(history.lastTradeAt ? {} : { lastTradeAt: 1 }),
-                ...(history.lastTradeSignature ? {} : { lastTradeSignature: 1 }),
-              },
-            },
-            writeOptions,
-          );
-          if (walletRestore.matchedCount !== 1 && !await ExecuteWallet.exists({
-            ...walletIdentity, eid: history.eid, wid: history.wid, isActive: false,
-          }).read("primary")) {
-            throw new Error(`Could not restore canonical wallet row for ${history.address}`);
-          }
-        } catch (error) {
-          restoreErrors.push(error);
-        }
+    const claims = [];
+    const restore = (row, fields) => {
+      const $set = {}, $unset = {};
+      for (const field of fields) {
+        if (Object.hasOwn(row, field)) $set[field] = row[field];
+        else $unset[field] = 1;
       }
-      if (poolAttempted) {
-        try {
-          const poolRestore = await ExecuteWalletAddress.updateOne(
-            { _id: history.walletAddressId, address: history.address, status: "in_use", useLine: line, useEid: eid },
-            {
-              $set: { status: "ended", useLine: history.line, useEid: history.eid, endTime: history.recycledAt },
-              $unset: { useTime: 1 },
-            },
-            writeOptions,
-          );
-          if (poolRestore.matchedCount !== 1 && !await ExecuteWalletAddress.exists(sourcePoolFilter(history)).read("primary")) {
-            throw new Error(`Could not restore address-pool state for ${history.address}`);
-          }
-        } catch (error) {
-          restoreErrors.push(error);
-        }
-      }
-      if (restoreErrors.length === 0) {
-        try {
-          const historyRestore = await ExecuteWalletHistory.updateOne(
-            { _id: history._id, reusedByEid: eid, reusedByWid: wid },
-            { $unset: { reusedByEid: 1, reusedByWid: 1 } },
-            writeOptions,
-          );
-          if (historyRestore.matchedCount !== 1) {
-            throw new Error(`Could not release history claim for ${history.address}`);
-          }
-        } catch (error) {
-          restoreErrors.push(error);
-        }
-      }
-      if (restoreErrors.length > 0) {
-        throw new Error(restoreErrors.map((error) => error.message).join("; "));
-      }
+      return { ...(Object.keys($set).length && { $set }), ...(Object.keys($unset).length && { $unset }) };
     };
-
     try {
-      for (const [index, history] of candidates.entries()) {
+      for (const [index, { wallet, pool, sourceLine }] of candidates.entries()) {
         await assertLock();
+        const source = await readBatch(wallet.eid);
+        if (getWalletReuseBatchRejection(wallet, source, bossAddress) || source.line !== sourceLine) {
+          throw new Error("Historical wallet source batch changed");
+        }
+        if (!pool && await readPool(wallet.address)) {
+          throw new Error("Historical wallet pool ownership changed");
+        }
         const wid = index + 1;
-        const claimed = await ExecuteWalletHistory.updateOne(
-          {
-            _id: history._id,
-            address: history.address,
-            sourceExecuteWalletId: history.sourceExecuteWalletId,
-            line: history.line,
-            eid: history.eid,
-            wid: history.wid,
-            active: false,
-            hasTransaction: true,
-            recycledAt: history.recycledAt,
-            lastTradeAt: history.lastTradeAt,
-            lastTradeSignature: history.lastTradeSignature,
-            reusedByEid: { $exists: false },
-            $or: unusedReuseCount,
-          },
-          { $set: { reusedByEid: eid, reusedByWid: wid } },
-          writeOptions,
-        );
+        const identity = { _id: wallet._id, address: wallet.address };
+        const sourceFilter = { ...identity, ...snapshot(wallet, walletFields) };
+        const assignment = {
+          eid, wid, isActive: true, createTime: now, reusedFromEid: wallet.eid, reuseCount: 1,
+          hasTransaction: false, ...(wallet.wid != null && { reusedFromWid: wallet.wid }),
+          ...(pool && { walletAddressId: pool._id }),
+        };
+        const assigned = { ...wallet, ...assignment };
+        for (const field of ["lastTradeAt", "lastTradeSignature", "recycledAt"]) delete assigned[field];
+        const assignedFilter = { ...identity, ...snapshot(assigned, walletFields) };
+        const claim = { wallet, pool, sourceFilter, assignedFilter, wid };
+        claims.push(claim);
+        const claimed = await ExecuteWallet.updateOne(sourceFilter, {
+          $set: assignment,
+          $unset: { lastTradeAt: 1, lastTradeSignature: 1, recycledAt: 1 },
+        }, writeOptions);
         if (claimed.matchedCount !== 1) {
+          // Another target may now own this wallet. Do not compensate a rejected claim.
+          claims.pop();
           throw new Error("Historical wallet claim changed; reconcile before retrying");
         }
-        const claim = { history, wid };
-        claimedHistories.push(claim);
-
-        if (history.walletAddressId) {
+        if (pool) {
+          await assertLock();
           claim.poolAttempted = true;
-          const updated = await ExecuteWalletAddress.updateOne(
-            sourcePoolFilter(history),
-            { $set: { status: "in_use", useLine: line, useEid: eid, useTime: now }, $unset: { endTime: 1 } },
-            writeOptions,
-          );
+          const updated = await ExecuteWalletAddress.updateOne(poolSnapshot(pool), {
+            $set: { status: "in_use", useLine: line, useEid: eid, useTime: now }, $unset: { endTime: 1 },
+          }, writeOptions);
           if (updated.matchedCount !== 1) {
+            claim.poolAttempted = false;
             throw new Error("Historical wallet pool claim changed; reconcile before retrying");
           }
         }
-
-        // ExecuteWallet.address is globally unique. Reuse the canonical wallet row
-        // in place; ExecuteWalletHistory retains the old batch association.
-        claim.walletAttempted = true;
-        const updatedWallet = await ExecuteWallet.updateOne(
-          sourceWalletFilter(history),
-          {
-            $set: {
-              eid,
-              wid,
-              isActive: true,
-              createTime: now,
-              privateKey: history.privateKey,
-              ...(history.walletAddressId ? { walletAddressId: history.walletAddressId } : {}),
-              reusedFromEid: history.eid,
-              reusedFromWid: history.wid,
-              reuseCount: 1,
-            },
-            $unset: { lastTradeAt: 1, lastTradeSignature: 1 },
-          },
-          writeOptions,
-        );
-        if (updatedWallet.matchedCount !== 1) {
-          throw new Error("Canonical wallet row changed; reconcile before retrying");
-        }
-        assignedWallets.push({ address: history.address, wid });
       }
       await assertLock();
     } catch (error) {
       let compensationError;
-      for (const claim of claimedHistories.reverse()) {
+      for (const claim of claims.reverse()) {
         try {
-          await restoreClaim(claim);
+          await assertLock();
+          // Restore the pool first; do not make the main row selectable if ownership is uncertain.
+          if (claim.poolAttempted) {
+            const pool = claim.pool;
+            const result = await ExecuteWalletAddress.updateOne(
+              { _id: pool._id, address: pool.address, status: "in_use", useLine: line, useEid: eid, useTime: now, endTime: { $exists: false } },
+              restore(pool, poolFields), writeOptions,
+            );
+            if (result.matchedCount !== 1 && !await ExecuteWalletAddress.exists(poolSnapshot(pool)).read("primary")) {
+              throw new Error("Could not restore address-pool ownership");
+            }
+          }
+          const result = await ExecuteWallet.updateOne(claim.assignedFilter, restore(claim.wallet, walletFields), writeOptions);
+          if (result.matchedCount !== 1 && !await ExecuteWallet.exists(claim.sourceFilter).read("primary")) {
+            throw new Error("Could not restore wallet ownership");
+          }
         } catch (restoreError) {
           compensationError ||= restoreError;
         }
       }
       if (compensationError) {
-        throw new Error(
-          `Wallet reuse failed and compensation needs reconciliation: ${error.message}; ${compensationError.message}`,
-        );
+        throw new Error(`Wallet reuse failed and compensation needs reconciliation: ${error.message}; ${compensationError.message}`);
       }
       throw error;
     }
-    await this.fundExecuteWallets(executeData, boss, assignedWallets, amounts, assertLock);
-    const batchUpdate = await ExecuteData.updateOne(
-      { eid, active: true },
-      { $set: { walletsExist: true } },
-      writeOptions,
-    );
-    if (batchUpdate.matchedCount !== 1) {
-      throw new Error("Execute batch changed after wallet funding; reconcile before retrying");
-    }
-    return true;
+    // A funding error can be ambiguous. Keep the assignments for reconciliation rather than reusing them again.
+    return this.fundExecuteWallets(executeData, boss, claims.map(({ wallet, wid }) => ({ address: wallet.address, wid })), amounts, assertLock);
   }
 
   async generateWalletsFromAddressPool(line, executeData, boss, amounts, assertLock) {
@@ -1055,7 +906,7 @@ class ExecuteSwap extends Service {
   async recycleSolUnderLock(line, force, assertLock) {
     console.log(chalk.green("Ended：recycle"));
     const { ctx } = this;
-    // Only recycle active wallets; repeated calls must not rewrite history.
+    // Only recycle active wallets so retries do not overwrite wallets already recovered.
     const wallets = await this.getWallets(line);
     const executeData = await this.getExecuteData(line);
 
@@ -1094,13 +945,6 @@ class ExecuteSwap extends Service {
       // leave the wallet ineligible until the backfill can verify the latest swap.
       const tradeUpdate = trade ? {} : { $unset: { lastTradeAt: 1, lastTradeSignature: 1 } };
       await assertLock();
-
-      const historyKey = {
-        sourceExecuteWalletId: currentWallet._id,
-        eid: executeData.eid,
-        line,
-        wid: currentWallet.wid,
-      };
       const poolRecord = await ctx.model.ExecuteWalletAddress.findOneAndUpdate(
         { address: wallet.address },
         {
@@ -1116,40 +960,19 @@ class ExecuteSwap extends Service {
         { new: true, upsert: true, writeConcern: { w: 1, j: true } },
       ).lean();
       await assertLock();
-      const savedHistory = await ctx.model.ExecuteWalletHistory.findOneAndUpdate(
-        historyKey,
+      const result = await ctx.model.ExecuteWallet.updateOne(
+        { _id: currentWallet._id, eid: executeData.eid, isActive: true },
         {
           $set: {
-            address: wallet.address,
-            privateKey: bs58.encode(wallet.keypair.secretKey),
-            active: false,
-            hasTransaction: Boolean(trade || currentWallet.hasTransaction),
-            reuseCount: Number(currentWallet.reuseCount || 0),
-            createTime: currentWallet.createTime || currentWallet._id.getTimestamp(),
-            ...trade,
-            recycledAt: now,
-            walletAddressId: poolRecord._id,
+            isActive: false, recycledAt: now, walletAddressId: poolRecord._id,
+            ...(trade && { hasTransaction: true, ...trade }),
           },
           ...tradeUpdate,
         },
-        { new: true, upsert: true, writeConcern: { w: 1, j: true } },
-      ).lean();
-      await assertLock();
-      const result = await ctx.model.ExecuteWallet.updateOne(
-        { _id: currentWallet._id, eid: executeData.eid },
-        { $set: { isActive: false, ...(trade && { hasTransaction: true, ...trade }) }, ...tradeUpdate },
         { writeConcern: { w: 1, j: true } },
       );
       if (result.matchedCount !== 1) {
         throw new Error(`Could not mark recycled wallet ${wallet.address} inactive`);
-      }
-      // Save the canonical history row id on the recycled record for audits.
-      if (savedHistory?._id && currentWallet.walletAddressId !== poolRecord._id) {
-        await ctx.model.ExecuteWallet.updateOne(
-          { _id: currentWallet._id, eid: executeData.eid },
-          { $set: { walletAddressId: poolRecord._id } },
-          { writeConcern: { w: 1, j: true } },
-        );
       }
     }
     return true;
@@ -1260,20 +1083,11 @@ class ExecuteSwap extends Service {
   async markWalletsAsTransacted(addresses) {
     const uniqueAddresses = [...new Set((addresses || []).filter(Boolean))];
     if (uniqueAddresses.length === 0) return;
-    const { ExecuteWallet, ExecuteWalletHistory } = this.ctx.model;
-    const writeOptions = { writeConcern: { w: 1, j: true } };
-    await Promise.all([
-      ExecuteWallet.updateMany(
-        { address: { $in: uniqueAddresses } },
-        { $set: { hasTransaction: true } },
-        writeOptions,
-      ),
-      ExecuteWalletHistory.updateMany(
-        { address: { $in: uniqueAddresses }, active: false },
-        { $set: { hasTransaction: true } },
-        writeOptions,
-      ),
-    ]);
+    await this.ctx.model.ExecuteWallet.updateMany(
+      { address: { $in: uniqueAddresses } },
+      { $set: { hasTransaction: true } },
+      { writeConcern: { w: 1, j: true } },
+    );
   }
 
   getWalletBuyType(wallet) {

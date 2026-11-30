@@ -113,7 +113,70 @@ function reverseBnLayoutFormatter(obj, options = {}) {
   return newObj;
 }
 
+const DEFAULT_WALLET_REUSE_BEFORE_DAYS = 5;
+const WALLET_REUSE_TRADE_EVIDENCE = {
+  lastTradeAt: { $type: "date" },
+  lastTradeSignature: { $type: "string", $gt: "" },
+};
+const WALLET_REUSE_BATCH_FIELDS = { line: 1, active: 1, bossStatus: 1, bossPending: 1, bossAddress: 1 };
+const WALLET_REUSE_POOL_FIELDS = { address: 1, status: 1, useLine: 1, useEid: 1, useTime: 1, endTime: 1 };
+
+function getWalletReuseCriteria(now, targetEid, options = {}) {
+  const { reuseBeforeTime: exclusiveCutoff, reuseBeforeEid } = options;
+  const days = exclusiveCutoff != null || reuseBeforeEid != null
+    ? null : options.reuseBeforeDays ?? DEFAULT_WALLET_REUSE_BEFORE_DAYS;
+  const cutoff = days == null ? now : new Date(now.getTime() - days * 86400000);
+  const filter = {
+    isActive: false,
+    hasTransaction: true,
+    reusedFromEid: { $exists: false },
+    reusedFromWid: { $exists: false },
+    $or: [{ reuseCount: 0 }, { reuseCount: { $exists: false } }],
+    eid: { $gt: 0, ...(targetEid != null && { $ne: targetEid }), ...(reuseBeforeEid != null && { $lt: reuseBeforeEid }) },
+    lastTradeAt: { $type: "date", $lte: cutoff, ...(exclusiveCutoff && { $lt: exclusiveCutoff }) },
+    lastTradeSignature: WALLET_REUSE_TRADE_EVIDENCE.lastTradeSignature,
+  };
+  return { filter, days, cutoff, exclusiveCutoff };
+}
+
+function isValidWalletDate(value) {
+  return value instanceof Date && Number.isFinite(value.getTime());
+}
+
+function hasWalletReuseEvidence(wallet, now, { cutoff, exclusiveCutoff }) {
+  const { lastTradeAt, lastTradeSignature, recycledAt } = wallet;
+  return isValidWalletDate(lastTradeAt) && lastTradeAt <= cutoff &&
+    (!exclusiveCutoff || lastTradeAt < exclusiveCutoff) &&
+    typeof lastTradeSignature === "string" && Boolean(lastTradeSignature.trim()) &&
+    (!Object.hasOwn(wallet, "recycledAt") || (isValidWalletDate(recycledAt) && recycledAt <= now && lastTradeAt <= recycledAt));
+}
+
+function getWalletReuseBatchRejection(wallet, batch, targetBossAddress) {
+  if (wallet.address === targetBossAddress) return "bossAddress";
+  if (!batch || !Number.isSafeInteger(batch.line) || batch.line < 1 || batch.bossPending === true) return "sourceBatchMismatch";
+  if (wallet.address === batch.bossAddress) return "bossAddress";
+  if (!Object.hasOwn(wallet, "recycledAt") &&
+      (batch.active !== false || (Object.hasOwn(batch, "bossStatus") && batch.bossStatus !== "retired"))) {
+    return "legacyBatchNotRetired";
+  }
+  return null;
+}
+
+function matchesWalletReusePool(wallet, pool, sourceLine, now) {
+  if (wallet.walletAddressId != null && String(wallet.walletAddressId) !== String(pool?._id)) return false;
+  return !pool || (pool.status === "ended" && pool.useLine === sourceLine && String(pool.useEid) === String(wallet.eid) &&
+    isValidWalletDate(pool.endTime) && pool.endTime <= now && wallet.lastTradeAt <= pool.endTime);
+}
+
 module.exports = {
+  DEFAULT_WALLET_REUSE_BEFORE_DAYS,
+  WALLET_REUSE_TRADE_EVIDENCE,
+  WALLET_REUSE_BATCH_FIELDS,
+  WALLET_REUSE_POOL_FIELDS,
+  getWalletReuseCriteria,
+  hasWalletReuseEvidence,
+  getWalletReuseBatchRejection,
+  matchesWalletReusePool,
   retrieveEnvVariable,
   sleep,
   splitIntoBundles,
