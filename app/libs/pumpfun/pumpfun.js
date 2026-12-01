@@ -17,6 +17,15 @@ const bondingCurveAccount_1 = require("./bondingCurveAccount");
 const bn_js_1 = require("bn.js");
 const util_1 = require("./util");
 const IDL_1 = require("./IDL");
+const {
+  PUMP_SDK,
+  GLOBAL_PDA,
+  PUMP_FEE_CONFIG_PDA,
+  getBuyTokenAmountFromSolAmount,
+  getBuyV3TokenAmountFromQuoteAmount,
+  getSellSolAmountFromTokenAmount,
+  getFeeRecipient,
+} = require("@pump-fun/pump-sdk");
 const PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const PUMP_PROGRAM_ID = new web3_js_1.PublicKey(PROGRAM_ID);
 const PUMPFUN_GLOBAL_VOLUME_ACCUMULATOR_SEED = "global_volume_accumulator";
@@ -39,9 +48,6 @@ const PUMPFUN_BUYBACK_ACCOUNT = new web3_js_1.PublicKey(
 const PUMPFUN_BUY_DISCRIMINATOR = Buffer.from([
   102, 6, 61, 18, 1, 218, 235, 234,
 ]);
-const PUMPFUN_SELL_DISCRIMINATOR = Buffer.from([
-  51, 230, 133, 164, 1, 127, 131, 173,
-]);
 const MPL_TOKEN_METADATA_PROGRAM_ID =
   "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
 exports.GLOBAL_ACCOUNT_SEED = "global";
@@ -50,6 +56,26 @@ exports.BONDING_CURVE_SEED = "bonding-curve";
 exports.CREATOR_VAULT_SEED = "creator-vault";
 exports.METADATA_SEED = "metadata";
 exports.DEFAULT_DECIMALS = 6;
+
+function positiveTradeAmount(value) {
+  const amount = new bn_js_1(value.toString());
+  if (amount.lten(0) || amount.bitLength() > 64) {
+    throw new RangeError("Pump.fun trade amount must be a positive u64");
+  }
+  return amount;
+}
+
+function minOutputAfterSlippage(expectedOut, slippageBasisPoints) {
+  slippageBasisPoints = BigInt(slippageBasisPoints);
+  if (slippageBasisPoints < 0n || slippageBasisPoints > 10_000n) {
+    throw new RangeError("slippageBasisPoints must be between 0 and 10000");
+  }
+  if (expectedOut.lten(0)) {
+    throw new Error("Pump.fun trade amount is too small for a positive output");
+  }
+  return expectedOut.muln(Number(10_000n - slippageBasisPoints)).divn(10_000);
+}
+
 class PumpFunSDK {
   program;
   connection;
@@ -106,15 +132,17 @@ class PumpFunSDK {
     commitment = util_1.DEFAULT_COMMITMENT,
     finality = util_1.DEFAULT_FINALITY
   ) {
-    let buyTx = await this.getBuyInstructionsBySolAmount(
-      buyer,
-      mint,
-      buyAmountSol,
-      slippageBasisPoints,
-      commitment
+    const transaction = await this.getBuyInstructionsBySolAmount(
+      buyer, mint, buyAmountSol, slippageBasisPoints, commitment,
     );
-    let buyResults = await (0, util_1.returnTx)(buyTx, priorityFees);
-    return buyResults;
+    return util_1.returnTx(transaction, priorityFees);
+  }
+  // The GMGN and Padre wrappers consume the legacy instruction's account and data layout.
+  async buyLegacy(buyer, mint, buyAmountSol, slippageBasisPoints, priorityFees, commitment) {
+    const transaction = await this.getLegacyBuyInstructionsBySolAmount(
+      buyer, mint, buyAmountSol, slippageBasisPoints, commitment,
+    );
+    return util_1.returnTx(transaction, priorityFees);
   }
   async sell(
     seller,
@@ -166,7 +194,88 @@ class PumpFunSDK {
       .signers([mint])
       .transaction();
   }
+  async getSolTradeState(mint, commitment) {
+    const [mintInfo, curveInfo, globalInfo, feeConfigInfo] = await this.connection.getMultipleAccountsInfo(
+      [mint, this.getBondingCurvePDA(mint), GLOBAL_PDA, PUMP_FEE_CONFIG_PDA],
+      commitment,
+    );
+    if (!mintInfo) throw new Error(`Mint account not found: ${mint.toBase58()}`);
+    if (!mintInfo.owner.equals(spl_token_1.TOKEN_2022_PROGRAM_ID) &&
+        !mintInfo.owner.equals(spl_token_1.TOKEN_PROGRAM_ID)) {
+      throw new Error(`Unsupported token program for mint: ${mint.toBase58()}`);
+    }
+    if (!curveInfo) throw new Error(`Bonding curve account not found: ${mint.toBase58()}`);
+    if (!globalInfo || !feeConfigInfo) throw new Error("Pump.fun global or fee config account not found");
+    const bondingCurve = PUMP_SDK.decodeBondingCurve(curveInfo);
+    if (bondingCurve.complete) throw new Error("Curve is complete");
+    if (!bondingCurve.quoteMint.equals(web3_js_1.PublicKey.default) &&
+        !bondingCurve.quoteMint.equals(spl_token_1.NATIVE_MINT)) {
+      throw new Error(`Pump.fun SOL route cannot trade quote mint ${bondingCurve.quoteMint.toBase58()}`);
+    }
+    return {
+      global: PUMP_SDK.decodeGlobal(globalInfo),
+      feeConfig: PUMP_SDK.decodeFeeConfig(feeConfigInfo),
+      bondingCurve,
+      mintSupply: new bn_js_1(spl_token_1.unpackMint(mint, mintInfo, mintInfo.owner).supply.toString()),
+      tokenProgram: mintInfo.owner,
+    };
+  }
+
   async getBuyInstructionsBySolAmount(
+    buyer,
+    mint,
+    buyAmountSol,
+    slippageBasisPoints = 500n,
+    commitment = util_1.DEFAULT_COMMITMENT,
+  ) {
+    const amount = positiveTradeAmount(buyAmountSol);
+    const trade = await this.getSolTradeState(mint, commitment);
+    const { bondingCurve, global, tokenProgram } = trade;
+    const associatedUser = spl_token_1.getAssociatedTokenAddressSync(mint, buyer, false, tokenProgram);
+    const common = { user: buyer, mint, tokenProgram, buybackFeeRecipient: PUMPFUN_BUYBACK_ACCOUNT };
+    if (bondingCurve.isCashbackCoin) {
+      // V3 rejects existing cashback coins (6094); retain SOL routing via V2.
+      const [userInfo] = await this.connection.getMultipleAccountsInfo([associatedUser], commitment);
+      const transaction = new web3_js_1.Transaction();
+      if (!userInfo) {
+        transaction.add(spl_token_1.createAssociatedTokenAccountIdempotentInstruction(
+          buyer, associatedUser, buyer, mint, tokenProgram,
+        ));
+      }
+      const tokens = getBuyTokenAmountFromSolAmount({ ...trade, amount, quoteMint: spl_token_1.NATIVE_MINT });
+      const minTokens = minOutputAfterSlippage(tokens, slippageBasisPoints);
+      return transaction.add(await PUMP_SDK.getBuyV2InstructionRaw({
+        ...common,
+        creator: bondingCurve.creator,
+        feeRecipient: getFeeRecipient(global, bondingCurve.isMayhemMode),
+        amount: minTokens.isZero() ? new bn_js_1(1) : minTokens,
+        quoteAmount: amount,
+      }));
+    }
+
+    const curveAta = spl_token_1.getAssociatedTokenAddressSync(mint, this.getBondingCurvePDA(mint), true, tokenProgram);
+    const [associatedUserAccountInfo, curveAtaInfo] = await this.connection.getMultipleAccountsInfo(
+      [associatedUser, curveAta], commitment,
+    );
+    const curveBaseTokenBalance = new bn_js_1(
+      spl_token_1.unpackAccount(curveAta, curveAtaInfo, tokenProgram).amount.toString(),
+    );
+    const tokens = getBuyV3TokenAmountFromQuoteAmount({ ...trade, amount, curveBaseTokenBalance });
+    const instructions = await PUMP_SDK.buyExactQuoteInV3Instructions({
+      ...common,
+      bondingCurve,
+      associatedUserAccountInfo,
+      quoteAmount: amount,
+      // Apply the service's exact bps floor once; SDK percentage steps are 10 bps.
+      amount: minOutputAfterSlippage(tokens, slippageBasisPoints),
+      slippage: 0,
+      quoteTokenProgram: spl_token_1.TOKEN_PROGRAM_ID,
+      partialFill: false,
+    });
+    return new web3_js_1.Transaction().add(...instructions);
+  }
+
+  async getLegacyBuyInstructionsBySolAmount(
     buyer,
     mint,
     buyAmountSol,
@@ -354,109 +463,43 @@ class PumpFunSDK {
     slippageBasisPoints = 500n,
     commitment = util_1.DEFAULT_COMMITMENT
   ) {
-    let bondingCurveAccount = await this.getBondingCurveAccount(
+    const amount = positiveTradeAmount(sellTokenAmount);
+    const trade = await this.getSolTradeState(mint, commitment);
+    const expectedOut = getSellSolAmountFromTokenAmount({ ...trade, amount });
+    const minOut = minOutputAfterSlippage(expectedOut, slippageBasisPoints);
+    return this.buildSolSellTransaction(seller, mint, amount, minOut, trade);
+  }
+
+  async buildSolSellTransaction(seller, mint, amount, minQuoteAmount, trade, feeRecipient) {
+    const { bondingCurve, global, tokenProgram } = trade;
+    const common = {
+      user: seller,
       mint,
-      commitment
-    );
-    if (!bondingCurveAccount) {
-      throw new Error(`Bonding curve account not found: ${mint.toBase58()}`);
+      amount,
+      quoteAmount: minQuoteAmount,
+      tokenProgram,
+      buybackFeeRecipient: PUMPFUN_BUYBACK_ACCOUNT,
+    };
+    if (bondingCurve.isCashbackCoin) {
+      return new web3_js_1.Transaction().add(await PUMP_SDK.getSellV2InstructionRaw({
+        ...common,
+        creator: bondingCurve.creator,
+        feeRecipient: feeRecipient || getFeeRecipient(global, bondingCurve.isMayhemMode),
+      }));
     }
-    let globalAccount = await this.getGlobalAccount(commitment);
-    let minSolOutput = bondingCurveAccount.getSellPrice(
-      sellTokenAmount,
-      globalAccount.feeBasisPoints
-    );
-    let sellAmountWithSlippage = (0, util_1.calculateWithSlippageSell)(
-      minSolOutput,
-      slippageBasisPoints
-    );
-    return await this.getSellInstructions(
-      seller,
-      mint,
-      globalAccount.feeRecipient,
-      sellTokenAmount,
-      sellAmountWithSlippage
-    );
+    const instructions = await PUMP_SDK.sellV3Instructions({
+      ...common,
+      bondingCurve,
+      slippage: 0, // quoteAmount is already the caller's minimum, not an estimate.
+      quoteTokenProgram: spl_token_1.TOKEN_PROGRAM_ID,
+    });
+    return new web3_js_1.Transaction().add(...instructions);
   }
   async getSellInstructions(seller, mint, feeRecipient, amount, minSolOutput) {
-    const mintInfo = await this.connection.getAccountInfo(mint, "confirmed");
-    if (!mintInfo) {
-      throw new Error(`Mint account not found: ${mint.toBase58()}`);
-    }
-    const tokenProgram = mintInfo.owner.equals(
-      spl_token_1.TOKEN_2022_PROGRAM_ID
-    )
-      ? spl_token_1.TOKEN_2022_PROGRAM_ID
-      : spl_token_1.TOKEN_PROGRAM_ID;
-    const bondingCurve = this.getBondingCurvePDA(mint);
-    const associatedBondingCurve = (0,
-    spl_token_1.getAssociatedTokenAddressSync)(
-      mint,
-      bondingCurve,
-      true,
-      tokenProgram
+    const trade = await this.getSolTradeState(mint, "confirmed");
+    return this.buildSolSellTransaction(
+      seller, mint, positiveTradeAmount(amount), new bn_js_1(minSolOutput.toString()), trade, feeRecipient,
     );
-    const associatedUser = await (0, spl_token_1.getAssociatedTokenAddress)(
-      mint,
-      seller,
-      false,
-      tokenProgram
-    );
-    const [global] = web3_js_1.PublicKey.findProgramAddressSync(
-      [Buffer.from(exports.GLOBAL_ACCOUNT_SEED)],
-      PUMP_PROGRAM_ID
-    );
-    const bondingCurveAccount = await this.getBondingCurveAccount(
-      mint,
-      "confirmed"
-    );
-    if (!bondingCurveAccount) {
-      throw new Error(`Bonding curve account not found: ${mint.toBase58()}`);
-    }
-    const creatorVault = this.getCreatorVaultPDA(bondingCurveAccount.creator);
-    // The deployed Pump.fun sell instruction treats the accounts after
-    // `fee_program` as remaining accounts. The first remaining account must
-    // be the V2 bonding-curve PDA; the legacy extra account is rejected with
-    // InvalidBondingCurveV2 (6074).
-    const bondingCurveV2 = web3_js_1.PublicKey.findProgramAddressSync(
-      [Buffer.from("bonding-curve-v2"), mint.toBuffer()],
-      PUMP_PROGRAM_ID,
-    )[0];
-    const key = (pubkey, isWritable = false, isSigner = false) => ({
-      pubkey,
-      isWritable,
-      isSigner,
-    });
-    const data = Buffer.alloc(24);
-    PUMPFUN_SELL_DISCRIMINATOR.copy(data, 0);
-    data.writeBigUInt64LE(BigInt(amount.toString()), 8);
-    data.writeBigUInt64LE(BigInt(minSolOutput.toString()), 16);
-    const transaction = new web3_js_1.Transaction();
-    transaction.add(
-      new web3_js_1.TransactionInstruction({
-        programId: PUMP_PROGRAM_ID,
-        data,
-        keys: [
-          key(global),
-          key(feeRecipient, true),
-          key(mint),
-          key(bondingCurve, true),
-          key(associatedBondingCurve, true),
-          key(associatedUser, true),
-          key(seller, true, true),
-          key(web3_js_1.SystemProgram.programId),
-          key(creatorVault, true),
-          key(tokenProgram),
-          key(PUMPFUN_EVENT_AUTHORITY),
-          key(PUMP_PROGRAM_ID),
-          key(PUMPFUN_FEE_CONFIG, true),
-          key(PUMPFUN_FEE_PROGRAM, true),
-          key(bondingCurveV2),
-          key(PUMPFUN_BUYBACK_ACCOUNT, true),
-        ],
-      })
-    );
-    return transaction;
   }
   async getBondingCurveAccount(mint, commitment = util_1.DEFAULT_COMMITMENT) {
     const tokenAccount = await this.connection.getAccountInfo(

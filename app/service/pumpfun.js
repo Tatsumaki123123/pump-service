@@ -220,6 +220,7 @@ class PumpFun extends Service {
     this.canBuy = true;
   }
   async buyToken(token, amount = 0.01) {
+    const { ctx } = this;
     try {
       // if (!this.canBuy) return false;
       // this.canBuy = false;
@@ -646,7 +647,7 @@ class PumpFun extends Service {
           const solAmountLamports = BigInt(
             Math.trunc(buyAmount * LAMPORTS_PER_SOL),
           );
-          const buyTx = await pfSwap.buy(
+          const buyTx = await pfSwap.buyLegacy(
             user,
             tokenMint,
             solAmountLamports,
@@ -658,7 +659,7 @@ class PumpFun extends Service {
             "processed",
           );
           volumeIxs = [
-            // pfSwap.buy already prepends the configured compute budget
+            // The legacy builder already prepends the configured compute budget
             // instructions. Keep them in their original order and only
             // replace the Pump.fun buy instruction with the GMGN wrapper.
             ...createGmgnPumpfunBuyInstructions(
@@ -727,7 +728,7 @@ class PumpFun extends Service {
             axiomBuy.feeInstruction,
           ];
         } else if (wallet.isPadre || wallet.isPardre) {
-          const buyTx = await pfSwap.buy(
+          const buyTx = await pfSwap.buyLegacy(
             user,
             tokenMint,
             BigInt(Math.trunc(buyAmount * LAMPORTS_PER_SOL)),

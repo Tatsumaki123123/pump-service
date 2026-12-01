@@ -18,7 +18,8 @@ export declare class PumpFunSDK {
     buy(buyer: PublicKey, mint: PublicKey, buyAmountSol: bigint, slippageBasisPoints?: bigint, priorityFees?: PriorityFee, commitment?: Commitment, finality?: Finality): Promise<Transaction>;
     sell(seller: PublicKey, mint: PublicKey, sellTokenAmount: bigint, slippageBasisPoints?: bigint, priorityFees?: PriorityFee, commitment?: Commitment, finality?: Finality): Promise<Transaction>;
     getCreateInstructions(creator: PublicKey, name: string, symbol: string, uri: string, mint: Keypair): Promise<Transaction>;
-    getBuyInstructionsBySolAmount(buyer: PublicKey, mint: PublicKey, buyAmountSol: bigint, slippageBasisPoints?: bigint, commitment?: Commitment, bondingCurveAccount?: BondingCurveAccount | null): Promise<Transaction>;
+    buyLegacy(buyer: PublicKey, mint: PublicKey, buyAmountSol: bigint, slippageBasisPoints?: bigint, priorityFees?: PriorityFee, commitment?: Commitment): Promise<Transaction>;
+    getBuyInstructionsBySolAmount(buyer: PublicKey, mint: PublicKey, buyAmountSol: bigint, slippageBasisPoints?: bigint, commitment?: Commitment): Promise<Transaction>;
     getBuyInstructions(buyer: PublicKey, mint: PublicKey, feeRecipient: PublicKey, amount: bigint, solAmount: bigint, bondingCurveCreator: PublicKey, commitment?: Commitment): Promise<Transaction>;
     getBuyInstructions2(buyer: PublicKey, mint: PublicKey, feeRecipient: PublicKey, amount: bigint, solAmount: bigint, commitment?: Commitment): Promise<Transaction>;
     getQuickBuyInstructions(buyer: PublicKey, mint: PublicKey, bondingCurveCreator: PublicKey, solAmount: bigint, slippageBasisPoints: bigint, priorityFees: PriorityFee, commitment?: Commitment): Promise<Transaction>;

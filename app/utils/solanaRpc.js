@@ -8,9 +8,13 @@ const pumpAmm = require("../libs/pumpfun/IDL/pumpswap.json");
 const { RAYDIUM_CPMM_PROGRAM_ID, RAYDIUM_LAUNCHPAD_PROGRAM_ID } = require("../constants/raydium");
 
 const discriminator = (name) => createHash("sha256").update(`global:${name}`).digest().subarray(0, 8).toString("hex");
-const swapProgram = (position, names) => ({ position, tags: new Set(names.map(discriminator)) });
+const swapProgram = (position, names) => new Map(names.map((name) => [discriminator(name), position]));
 const SWAP_PROGRAMS = new Map([
-  [pump.address, swapProgram(6, ["buy", "sell", "buy_exact_sol_in"])],
+  [pump.address, new Map([
+    ...swapProgram(6, ["buy", "sell", "buy_exact_sol_in"]),
+    ...swapProgram(13, ["buy_v2", "sell_v2", "buy_exact_quote_in_v2"]),
+    ...swapProgram(8, ["buy_v3", "sell_v3", "buy_exact_quote_in_v3"]),
+  ])],
   [pumpAmm.address, swapProgram(1, ["buy", "sell", "buy_exact_quote_in"])],
   [RAYDIUM_CPMM_PROGRAM_ID.toBase58(), swapProgram(0, ["swap_base_input", "swap_base_output"])],
   [RAYDIUM_LAUNCHPAD_PROGRAM_ID.toBase58(), swapProgram(0, ["buy_exact_in", "buy_exact_out", "sell_exact_in", "sell_exact_out"])],
@@ -91,10 +95,11 @@ function isConfirmedSwap(transaction, address) {
   ];
   return instructions.some((ix) => {
     const program = SWAP_PROGRAMS.get(ix.programId?.toString());
-    if (!program || ix.accounts?.[program.position]?.toString() !== address || !ix.data) return false;
+    if (!program || !ix.data) return false;
     try {
       const tag = Buffer.from(bs58.decode(ix.data).subarray(0, 8)).toString("hex");
-      return program.tags.has(tag);
+      const position = program.get(tag);
+      return position !== undefined && ix.accounts?.[position]?.toString() === address;
     } catch {
       return false;
     }
