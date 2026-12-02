@@ -200,7 +200,24 @@ describe("Execute wallet private key storage", () => {
     });
     assert.equal(await service.getWalletPrivateKeys("1", exportKey), `${encodeWalletKeypair(first.signer)}\n${second.row.privateKey}`);
     await assert.rejects(() => service.getWalletPrivateKeys({}, exportKey), /positive integer/);
+    const appDataKey = generateWalletPassword();
+    const { DEFAULT_WALLET_KEY } = require("../../../app/service/appData");
+    let storedKey = appDataKey;
+    let appDataReads = 0;
+    service.ctx.service = { appData: { getWalletKey: async () => { appDataReads++; return storedKey; } } };
+    await assert.rejects(() => service.getWalletPrivateKeys("1", appDataKey), /Invalid key/);
+    assert.equal(appDataReads, 0);
+
     delete process.env[EXPORT_ENV];
-    await assert.rejects(() => service.getWalletPrivateKey(first.address, exportKey), /Invalid key/);
+    for (const env of ["prod", "local"]) {
+      service.ctx.app.config.env = env;
+      await assert.rejects(() => service.getWalletPrivateKeys("1", exportKey), /Invalid key/);
+      assert.equal(await service.getWalletPrivateKeys("1", appDataKey), `${encodeWalletKeypair(first.signer)}\n${second.row.privateKey}`);
+    }
+    assert.equal(appDataReads, 4);
+    for (const rejected of [DEFAULT_WALLET_KEY, password]) {
+      storedKey = rejected;
+      await assert.rejects(() => service.getWalletPrivateKey(first.address, rejected), /Invalid key/);
+    }
   }));
 });

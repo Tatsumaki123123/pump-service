@@ -174,9 +174,8 @@ class WalletAdmin extends Service {
 
   async assertWalletExportKey(key) {
     const configured = process.env.EXECUTE_WALLET_EXPORT_KEY;
-    // Keep this credential separate from the storage password and outside MongoDB in production.
-    const accessKey = configured || (this.ctx.app?.config?.env === "prod" ? undefined
-      : await this.ctx.service.appData.getWalletKey());
+    // Use the existing AppData export key in either environment unless explicitly overridden.
+    const accessKey = configured || await this.ctx.service.appData.getWalletKey();
     if (!matchesExportKey(key, accessKey) || accessKey === AppData.DEFAULT_WALLET_KEY ||
         accessKey === process.env[PASSWORD_ENV]) {
       throw new Error("Invalid key");
