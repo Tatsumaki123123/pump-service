@@ -1,3 +1,5 @@
+const { encryptedPrivateKeyField, stripPrivateKey } = require("../utils/executeWalletCrypto");
+
 module.exports = (app) => {
   const mongoose = app.mongoose;
   const Schema = mongoose.Schema;
@@ -5,7 +7,7 @@ module.exports = (app) => {
   const WalletSchema = new Schema(
     {
       address: { type: String, unique: true, required: true },
-      privateKey: { type: String },
+      privateKey: encryptedPrivateKeyField(),
       walletAddressId: { type: Schema.Types.ObjectId, index: true },
       wid: { type: Number },
       eid: {
@@ -25,7 +27,7 @@ module.exports = (app) => {
       },
       reusedFromWid: { type: Number },
     },
-    { toJSON: { getters: true }, toObject: { getters: true } },
+    { toJSON: { getters: true, transform: stripPrivateKey }, toObject: { getters: true, transform: stripPrivateKey } },
   );
 
   WalletSchema.index({ eid: 1 });

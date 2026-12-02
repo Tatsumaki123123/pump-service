@@ -260,7 +260,6 @@ class RaydiumCpmm extends Service {
             buyAllObj.thirdBuy.push(wallet);
           }
         });
-        console.log(buyAllObj);
 
         for (const wallets of Object.values(buyAllObj)) {
           if (wallets.length > 0) {

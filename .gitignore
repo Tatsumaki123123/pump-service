@@ -8,6 +8,8 @@ yarn.lock
 coverage/
 .idea/
 run/
+keypair.json
+.env.*.secrets
 .DS_Store
 *.sw*
 *.un~

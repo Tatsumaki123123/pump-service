@@ -1,6 +1,9 @@
 "use strict";
 
 const { Service } = require("egg");
+const { timingSafeEqual } = require("node:crypto");
+const { PASSWORD_ENV, openWalletKeypair, encodeWalletKeypair } = require("../utils/executeWalletCrypto");
+const AppData = require("./appData");
 const bs58 = require("bs58");
 const {
   Keypair,
@@ -58,6 +61,13 @@ function keypairFromWallet(wallet) {
   }
 
   return keypair;
+}
+
+function matchesExportKey(key, accessKey) {
+  if (typeof key !== "string" || typeof accessKey !== "string" || !accessKey) return false;
+  const a = Buffer.from(key);
+  const b = Buffer.from(accessKey);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function normalizeAmount(amount) {
@@ -162,12 +172,20 @@ class WalletAdmin extends Service {
     };
   }
 
-  async getWalletPrivateKey(address, key) {
-    const walletAddress = normalizeAddress(address, "address");
-    const accessKey = await this.ctx.service.appData.getWalletKey();
-    if (typeof key !== "string" || key !== accessKey) {
+  async assertWalletExportKey(key) {
+    const configured = process.env.EXECUTE_WALLET_EXPORT_KEY;
+    // Keep this credential separate from the storage password and outside MongoDB in production.
+    const accessKey = configured || (this.ctx.app?.config?.env === "prod" ? undefined
+      : await this.ctx.service.appData.getWalletKey());
+    if (!matchesExportKey(key, accessKey) || accessKey === AppData.DEFAULT_WALLET_KEY ||
+        accessKey === process.env[PASSWORD_ENV]) {
       throw new Error("Invalid key");
     }
+  }
+
+  async getWalletPrivateKey(address, key) {
+    const walletAddress = normalizeAddress(address, "address");
+    await this.assertWalletExportKey(key);
 
     const wallet = await this.ctx.model.ExecuteWallet.findOne(
       { address: walletAddress },
@@ -177,25 +195,20 @@ class WalletAdmin extends Service {
       throw new Error("Wallet not found");
     }
 
-    keypairFromWallet(wallet);
     return {
       address: wallet.address,
-      privateKey: wallet.privateKey,
+      privateKey: encodeWalletKeypair(openWalletKeypair("wallet", wallet.address, wallet.privateKey)),
     };
   }
 
   async getWalletPrivateKeys(line, key) {
-    const accessKey = await this.ctx.service.appData.getWalletKey();
-    if (typeof key !== "string" || key !== accessKey) {
-      throw new Error("Invalid key");
-    }
+    await this.assertWalletExportKey(key);
 
-    if (line === undefined || line === null || line === "") {
-      throw new Error("line is required");
-    }
+    const lineId = typeof line === "string" && /^\d+$/.test(line) ? Number(line) : line;
+    if (!Number.isSafeInteger(lineId) || lineId < 1) throw new Error("line must be a positive integer");
 
     const executeData = await this.ctx.model.ExecuteData.findOne(
-      { line, active: true },
+      { line: lineId, active: true },
       { eid: 1 },
     ).lean();
     if (!executeData) {
@@ -211,8 +224,7 @@ class WalletAdmin extends Service {
 
     return wallets
       .map((wallet) => {
-        keypairFromWallet(wallet);
-        return wallet.privateKey;
+        return encodeWalletKeypair(openWalletKeypair("wallet", wallet.address, wallet.privateKey));
       })
       .join("\n");
   }
@@ -265,7 +277,7 @@ class WalletAdmin extends Service {
       }
 
       try {
-        const keypair = keypairFromWallet(wallet);
+        const keypair = openWalletKeypair("wallet", wallet.address, wallet.privateKey);
         const balanceLamports = await connection.getBalance(
           keypair.publicKey,
           "confirmed",
@@ -496,7 +508,7 @@ class WalletAdmin extends Service {
 
       let funding;
       try {
-        const keypair = keypairFromWallet(wallet);
+        const keypair = openWalletKeypair("wallet", wallet.address, wallet.privateKey);
         const claim = pumpSwap.createClaimCashbackInstruction(
           keypair.publicKey,
         );

@@ -105,7 +105,7 @@ describe("executeSwap single-wallet sell", () => {
     record.privateKey = bs58.encode(Keypair.generate().secretKey);
     await assert.rejects(
       () => service.getWalletWithSellConfig(1, address),
-      /sell wallet private key does not match its address/,
+      /Wallet private key does not match address/,
     );
   });
 

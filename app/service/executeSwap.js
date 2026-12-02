@@ -1,6 +1,6 @@
 const { Service } = require("egg");
 const chalk = require("chalk");
-const fs = require("fs");
+const { openWalletKeypair, sealWalletKeypair } = require("../utils/executeWalletCrypto");
 const { randomUUID } = require("crypto");
 
 const bs58 = require("bs58");
@@ -109,13 +109,10 @@ class ExecuteSwap extends Service {
     return true;
   }
 
-  async getExecuteData(line) {
-    const { ctx } = this;
-    const executeData = await ctx.model.ExecuteData.findOne({
-      active: true,
-      line,
-    }).read("primary").lean();
-    return executeData;
+  async getExecuteData(line, { includePrivateKey = false } = {}) {
+    const query = this.ctx.model.ExecuteData.findOne({ active: true, line });
+    if (includePrivateKey) query.select("+privateKey");
+    return query.read("primary").lean();
   }
 
   async addLine() {
@@ -140,7 +137,7 @@ class ExecuteSwap extends Service {
     const dataPayload = {
       eid,
       bossAddress: boss.publicKey.toBase58(),
-      privateKey: bs58.encode(boss.secretKey),
+      privateKey: sealWalletKeypair("boss", boss),
       active: false,
       bossStatus: "awaiting_funds",
       bossPending: true,
@@ -395,7 +392,7 @@ class ExecuteSwap extends Service {
 
   async generateWalletsUnderLock(line, walletSource, assertLock, reuseOptions) {
     const { ctx } = this;
-    const executeData = await this.getExecuteData(line);
+    const executeData = await this.getExecuteData(line, { includePrivateKey: true });
     if (!executeData) throw new Error("No active boss; fund the pending boss and call start first");
 
     const walletConfig = await this.getWalletConfig(line);
@@ -409,7 +406,7 @@ class ExecuteSwap extends Service {
       }
       return amount;
     });
-    const boss = Keypair.fromSecretKey(bs58.decode(executeData.privateKey));
+    const boss = openWalletKeypair("boss", executeData.bossAddress, executeData.privateKey);
     if (executeData.walletsExist) {
       ctx.logger?.info("[wallet-generate] " + JSON.stringify({
         line, eid: String(executeData.eid), walletSource, action: "refill",
@@ -436,12 +433,11 @@ class ExecuteSwap extends Service {
       return {
         wid: index + 1,
         address: keypair.publicKey.toBase58(),
-        privateKey: bs58.encode(keypair.secretKey),
+        privateKey: sealWalletKeypair("wallet", keypair),
         eid: executeData.eid,
         createTime: new Date(),
       };
     });
-    fs.writeFileSync("keypair.json", JSON.stringify(dbData));
     await assertLock();
     await ctx.model.ExecuteWallet.insertMany(dbData, { writeConcern: { w: 1, j: true } });
     return this.fundExecuteWallets(executeData, boss, dbData, amounts, assertLock);
@@ -532,7 +528,7 @@ class ExecuteSwap extends Service {
       const keypair = Keypair.generate();
       return {
         address: keypair.publicKey.toBase58(),
-        privateKey: bs58.encode(keypair.secretKey),
+        privateKey: sealWalletKeypair("pool", keypair),
         status: "unused",
         createTime: new Date(),
       };
@@ -659,7 +655,7 @@ class ExecuteSwap extends Service {
     const walletFields = ["eid", "wid", "isActive", "createTime", "walletAddressId", "recycledAt", "hasTransaction", "lastTradeAt", "lastTradeSignature", "reuseCount", "reusedFromEid", "reusedFromWid"];
     const poolFields = ["status", "useLine", "useEid", "useTime", "endTime"];
     const poolSnapshot = (pool) => ({ _id: pool._id, address: pool.address, ...snapshot(pool, poolFields) });
-    const wallets = ExecuteWallet.find(walletFilter)
+    const wallets = ExecuteWallet.find(walletFilter).select("+privateKey")
       .sort({ eid: 1, lastTradeAt: 1, _id: 1 }).read("primary").lean().allowDiskUse(true).cursor({ batchSize: 50 });
     const candidates = [];
     const batches = new Map();
@@ -682,8 +678,13 @@ class ExecuteSwap extends Service {
         const pool = await readPool(wallet.address);
         if (!matchesWalletReusePool(wallet, pool, batch.line, now)) { counts.poolMismatch++; continue; }
         let keypair;
-        try { keypair = Keypair.fromSecretKey(bs58.decode(wallet.privateKey)); } catch { /* Invalid legacy key. */ }
-        if (!keypair || keypair.publicKey.toBase58() !== wallet.address) { counts.invalidKey++; continue; }
+        try {
+          keypair = openWalletKeypair("wallet", wallet.address, wallet.privateKey);
+        } catch (error) {
+          if (error.code !== "WALLET_KEY_INVALID") throw error;
+          counts.invalidKey++;
+          continue;
+        }
         if (!await this.isExecuteWalletEmpty(keypair.publicKey)) { counts.nonEmpty++; continue; }
         candidates.push({ wallet, pool, sourceLine: batch.line });
         if (candidates.length === amounts.length) break;
@@ -831,7 +832,7 @@ class ExecuteSwap extends Service {
             },
           },
           { new: true },
-        ).lean();
+        ).select("+privateKey").lean();
         if (updated) claimed.push(updated);
       }
     } catch (error) {
@@ -844,14 +845,20 @@ class ExecuteSwap extends Service {
       throw new Error("Wallet addresses were claimed concurrently; retry generateWallets");
     }
 
-    const dbData = claimed.map((item, index) => ({
-      wid: index + 1,
-      address: item.address,
-      privateKey: item.privateKey,
-      walletAddressId: item._id,
-      eid: executeData.eid,
-      createTime: now,
-    }));
+    let dbData;
+    try {
+      dbData = claimed.map((item, index) => ({
+        wid: index + 1,
+        address: item.address,
+        privateKey: sealWalletKeypair("wallet", openWalletKeypair("pool", item.address, item.privateKey)),
+        walletAddressId: item._id,
+        eid: executeData.eid,
+        createTime: now,
+      }));
+    } catch (error) {
+      await releaseClaimed();
+      throw error;
+    }
     try {
       await ctx.model.ExecuteWallet.insertMany(dbData, { writeConcern: { w: 1, j: true } });
     } catch (error) {
@@ -873,11 +880,11 @@ class ExecuteSwap extends Service {
 
   async transferSolToWalletsUnderLock(line, assertLock) {
     const wallets = await this.getWallets(line);
-    const executeData = await this.getExecuteData(line);
+    const executeData = await this.getExecuteData(line, { includePrivateKey: true });
     const walletConfig = await this.getWalletConfig(line);
 
     if (wallets && executeData) {
-      const boss = Keypair.fromSecretKey(bs58.decode(executeData.privateKey));
+      const boss = openWalletKeypair("boss", executeData.bossAddress, executeData.privateKey);
       const amounts = walletConfig.map((item) => item.transferAmount);
       const newWallets = wallets.map((item) => new PublicKey(item.address));
       await assertLock();
@@ -933,6 +940,7 @@ class ExecuteSwap extends Service {
 
     for (const wallet of wallets || []) {
       await assertLock();
+      const poolPrivateKey = sealWalletKeypair("pool", wallet.keypair);
       const closed = await closeAllTokenAccounts(connection, wallet.keypair, force, { returnContext: true });
       console.log(chalk.green("transfer sol", wallet.address, executeData.bossAddress));
       await assertLock();
@@ -966,15 +974,15 @@ class ExecuteSwap extends Service {
         { address: wallet.address },
         {
           $set: {
-            privateKey: bs58.encode(wallet.keypair.secretKey),
             status: "ended",
             useEid: executeData.eid,
             useLine: line,
             endTime: now,
           },
-          $setOnInsert: { createTime: currentWallet.createTime || now },
+          // A status update must not rewrite an existing address-pool key.
+          $setOnInsert: { privateKey: poolPrivateKey, createTime: currentWallet.createTime || now },
         },
-        { new: true, upsert: true, writeConcern: { w: 1, j: true } },
+        { new: true, upsert: true, runValidators: true, writeConcern: { w: 1, j: true } },
       ).lean();
       await assertLock();
       const result = await ctx.model.ExecuteWallet.updateOne(
@@ -1656,7 +1664,7 @@ class ExecuteSwap extends Service {
       if (!isAll) {
         filter = { ...filter, isActive: true };
       }
-      const dbData = await ctx.model.ExecuteWallet.find(filter).sort({
+      const dbData = await ctx.model.ExecuteWallet.find(filter).select("+privateKey").sort({
         wid: 1,
         _id: 1,
       });
@@ -1664,7 +1672,7 @@ class ExecuteSwap extends Service {
         const wallets = dbData.map((wallet, index) => ({
           address: wallet.address,
           publicKey: new PublicKey(wallet.address),
-          keypair: Keypair.fromSecretKey(bs58.decode(wallet.privateKey)),
+          keypair: openWalletKeypair("wallet", wallet.address, wallet.privateKey),
         }));
         return wallets;
       } else {
@@ -1759,11 +1767,8 @@ class ExecuteSwap extends Service {
       throw new Error(`Active sell wallet not found for line ${line}: ${walletAddress}`);
     }
 
-    const keypair = this.decodeWalletKeypair(
-      wallet.privateKey,
-      walletAddress,
-      "sell wallet",
-    );
+    if (!wallet.privateKey) throw new Error("sell wallet private key is missing or invalid");
+    const keypair = openWalletKeypair("wallet", walletAddress, wallet.privateKey);
     const { privateKey, ...config } = lineData.walletConfig?.[walletIndex] || {};
     return this.normalizeWalletRouting({
       ...config,
@@ -2402,12 +2407,12 @@ class ExecuteSwap extends Service {
 
   async withdrawUnderLock(line, amount, assertLock) {
     const { ctx } = this;
-    const executeData = await this.getExecuteData(line);
+    const executeData = await this.getExecuteData(line, { includePrivateKey: true });
     if (!executeData) throw new Error("No active boss; call start to reconcile first");
     const lineData = await ctx.model.ExecuteLine.findOne({ lineId: line });
     console.log(chalk.green("withdraw", amount));
     if (lineData.withdrawAddress) {
-      const boss = Keypair.fromSecretKey(bs58.decode(executeData.privateKey));
+      const boss = openWalletKeypair("boss", executeData.bossAddress, executeData.privateKey);
       await assertLock();
       if (amount) {
         await transferSol(
@@ -2562,7 +2567,7 @@ class ExecuteSwap extends Service {
       const keypair = Keypair.generate();
       const newWalletData = {
         address: keypair.publicKey.toBase58(),
-        privateKey: bs58.encode(keypair.secretKey),
+        privateKey: sealWalletKeypair("wallet", keypair),
         eid: executeData.eid,
         isActive: false,
       };

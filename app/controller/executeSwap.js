@@ -195,6 +195,7 @@ class ExecuteSwap extends BaseController {
   async getWalletPrivateKey() {
     const { ctx } = this;
     const { address, key } = ctx.request.body;
+    ctx.set("Cache-Control", "no-store");
     const res = await ctx.service.walletAdmin.getWalletPrivateKey(address, key);
     this.success(res);
   }
@@ -202,6 +203,7 @@ class ExecuteSwap extends BaseController {
   async getWalletPrivateKeys() {
     const { ctx } = this;
     const { line, key, password } = ctx.request.body;
+    ctx.set("Cache-Control", "no-store");
     const res = await ctx.service.walletAdmin.getWalletPrivateKeys(
       line,
       key ?? password,

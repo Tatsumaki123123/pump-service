@@ -2,8 +2,7 @@
 
 const { Service } = require("egg");
 const { Keypair, PublicKey } = require("@solana/web3.js");
-const bs58 = require("bs58");
-const fs = require("fs");
+const { openWalletKeypair, sealWalletKeypair } = require("../utils/executeWalletCrypto");
 const { connection } = require("../constants");
 const { transferAllSol } = require("../utils/solana");
 
@@ -81,18 +80,6 @@ class BossLifecycle extends Service {
     const error = new Error(`Boss balance for ${address} is ${minContextSlot - fallback.context.slot} slot(s) behind required slot ${minContextSlot}; state is retained, retry shortly`);
     error.code = "BOSS_RPC_SLOT_LAG";
     throw error;
-  }
-
-  writeKeypair(candidate) {
-    try {
-      fs.writeFileSync("keypair.json", JSON.stringify({
-        bossAddress: candidate.bossAddress,
-        privateKey: candidate.privateKey,
-      }));
-    } catch (error) {
-      // MongoDB already holds the keypair; a file export error must not trigger another rotation.
-      this.ctx.logger.error("Boss keypair file export failed; keypair remains in MongoDB", error);
-    }
   }
 
   minimumBalance() {
@@ -185,7 +172,7 @@ class BossLifecycle extends Service {
         { bossStatus: { $in: ["pending", "awaiting_funds"] } },
         legacy,
       ],
-    }).select("+transferTransaction").read("primary").sort({ eid: -1 }).lean();
+    }).select("+transferTransaction +privateKey").read("primary").sort({ eid: -1 }).lean();
   }
 
   async assertNoPending(line) {
@@ -210,6 +197,7 @@ class BossLifecycle extends Service {
   async activate(candidate, previous, assertLock, minContextSlot) {
     const { ctx } = this;
     await assertLock();
+    openWalletKeypair("boss", candidate.bossAddress, candidate.privateKey);
     const balance = await this.readBalance(candidate.bossAddress, minContextSlot);
     if (balance.value < this.minimumBalance()) {
       throw this.pendingError(candidate, `Boss ${candidate.bossAddress} is awaiting finalized funds: needs at least ${this.minimumBalance()} lamports (${this.solAmount(this.minimumBalance())}), found ${balance.value}; send SOL to ${candidate.bossAddress} and start again`);
@@ -260,7 +248,6 @@ class BossLifecycle extends Service {
     if (result.matchedCount !== 1) throw new Error("Pending boss could not be activated");
 
     await this.verifyActive(candidate, assertLock, balance.context.slot);
-    this.writeKeypair(candidate);
     ctx.logger.info(`Boss activated: line=${candidate.line}, address=${candidate.bossAddress}, balanceLamports=${balance.value}, slot=${balance.context.slot}`);
     return true;
   }
@@ -288,7 +275,7 @@ class BossLifecycle extends Service {
     const repair = async () => {
       await this.prepareStorage();
       const candidate = await ctx.model.ExecuteData.findOne({ line: lineId })
-        .sort({ eid: -1, _id: -1 }).read("primary").lean();
+        .sort({ eid: -1, _id: -1 }).select("+privateKey").read("primary").lean();
       if (!candidate) throw new Error(`No ExecuteData exists for line ${lineId}`);
       const assertRepairTarget = async () => {
         const latest = await ctx.model.ExecuteData.findOne({ line: lineId })
@@ -322,10 +309,7 @@ class BossLifecycle extends Service {
         throw new Error("Latest boss is not in a repairable state");
       }
       // Validate the stored key before retiring the source. Never expose it.
-      const keypair = Keypair.fromSecretKey(bs58.decode(candidate.privateKey));
-      if (keypair.publicKey.toBase58() !== candidate.bossAddress) {
-        throw new Error("Latest boss private key does not match its address; repair refused");
-      }
+      openWalletKeypair("boss", candidate.bossAddress, candidate.privateKey);
       const balance = await this.readBalance(candidate.bossAddress);
       if (balance.value < this.minimumBalance()) {
         throw new Error(`Latest boss ${candidate.bossAddress} needs at least ${this.minimumBalance()} finalized lamports, found ${balance.value}; no active state was changed`);
@@ -543,10 +527,8 @@ class BossLifecycle extends Service {
     if (candidate.previousExecuteDataId && String(candidate.previousExecuteDataId) !== String(previous._id)) {
       throw new Error("Pending boss source changed; manual reconciliation required");
     }
-    const source = Keypair.fromSecretKey(bs58.decode(previous.privateKey));
-    if (source.publicKey.toBase58() !== previous.bossAddress) {
-      throw new Error("Source boss private key does not match its address");
-    }
+    const source = openWalletKeypair("boss", previous.bossAddress, previous.privateKey);
+    openWalletKeypair("boss", candidate.bossAddress, candidate.privateKey);
     // Timeout individual RPC calls, not the entire funding action: releasing
     // a lock must not leave a detached action that can later sign a new transfer.
     const fundingConnection = Object.fromEntries(
@@ -611,7 +593,7 @@ class BossLifecycle extends Service {
     const payload = {
       eid,
       bossAddress: boss.publicKey.toBase58(),
-      privateKey: bs58.encode(boss.secretKey),
+      privateKey: sealWalletKeypair("boss", boss),
       line,
       active: false,
       bossPending: true,
@@ -621,7 +603,6 @@ class BossLifecycle extends Service {
     };
     await assertLock();
     const [candidate] = await this.ctx.model.ExecuteData.create([payload], DURABLE_WRITE);
-    this.writeKeypair(candidate);
     if (!previous) {
       throw new Error(`Boss ${candidate.bossAddress} created awaiting funds; send at least ${this.minimumBalance()} lamports (${this.solAmount(this.minimumBalance())}) to this address then call start again`);
     }
@@ -635,7 +616,7 @@ class BossLifecycle extends Service {
     return this.ctx.service.executeSwap.withBossGenerationLock(line, async (assertLock) => {
       await this.prepareStorage();
       for (let index = 0; index < count; index++) {
-        const current = await this.ctx.service.executeSwap.getExecuteData(line);
+        const current = await this.ctx.service.executeSwap.getExecuteData(line, { includePrivateKey: true });
         // Recovery counts as completing the previously interrupted generation.
         if (await this.recover(line, current, assertLock)) continue;
         if (recoverOnly) return false;

@@ -11,6 +11,7 @@ const ExecuteSwap = require("../../../app/service/executeSwap");
 const ExecuteSwapController = require("../../../app/controller/executeSwap");
 const AxiomWallet = require("../../../app/service/axiomWallet");
 const { connection } = require("../../../app/constants");
+const { PASSWORD_ENV, generateWalletPassword, openWalletKeypair } = require("../../../app/utils/executeWalletCrypto");
 
 const day = 86400000;
 const daysAgo = (days) => new Date(Date.now() - days * day);
@@ -65,6 +66,7 @@ function mockReuse(rows, options = {}) {
           .sort((a, b) => Number(a.eid) - Number(b.eid) || a.lastTradeAt - b.lastTradeAt || String(a._id).localeCompare(String(b._id)))
           .map((row) => ({ ...row }));
         const query = {
+          select(fields) { assert.equal(fields, "+privateKey"); return this; },
           sort(sort) { assert.deepEqual(sort, { eid: 1, lastTradeAt: 1, _id: 1 }); return this; },
           read(preference) { assert.equal(preference, "primary"); return this; },
           lean() { return this; },
@@ -131,6 +133,8 @@ describe("executeSwap wallet recycle trade evidence", () => {
     connection.getParsedTokenAccountsByOwner = async () => ({ context: { slot: 100 }, value: [] });
     connection.getLatestBlockhash = async () => ({ blockhash: "not-used", lastValidBlockHeight: 0 });
     connection.sendTransaction = async () => assert.fail("an already empty wallet must not send a transfer");
+    const priorPassword = process.env[PASSWORD_ENV];
+    process.env[PASSWORD_ENV] = generateWalletPassword();
     try {
       const keypair = Keypair.generate();
       const wallet = { address: keypair.publicKey.toBase58(), keypair };
@@ -150,6 +154,8 @@ describe("executeSwap wallet recycle trade evidence", () => {
             },
           },
           ExecuteWalletAddress: { findOneAndUpdate: (filter, update) => {
+            assert.equal(Object.hasOwn(update.$set, "privateKey"), false);
+            assert.deepEqual(openWalletKeypair("pool", wallet.address, update.$setOnInsert.privateKey, { allowLegacy: false }).secretKey, keypair.secretKey);
             poolUpdate = update;
             return { lean: async () => ({ _id: "pool" }) };
           } },
@@ -178,6 +184,8 @@ describe("executeSwap wallet recycle trade evidence", () => {
       }
     } finally {
       Object.assign(connection, originals);
+      if (priorPassword === undefined) delete process.env[PASSWORD_ENV];
+      else process.env[PASSWORD_ENV] = priorPassword;
     }
   });
 });
@@ -205,7 +213,8 @@ describe("executeSwap wallet recycle RPC slots", () => {
         updateOne: async (_, update) => { writes.push(update.$set); return { matchedCount: 1 }; },
       },
       ExecuteWalletAddress: { findOneAndUpdate: (_, update) => {
-        writes.push(update.$set);
+        assert.equal(Object.hasOwn(update.$set, "privateKey"), false);
+        writes.push({ ...update.$set, privateKey: update.$setOnInsert.privateKey });
         return { lean: async () => ({ _id: "pool" }) };
       } },
     } };
@@ -261,14 +270,21 @@ describe("executeSwap wallet recycle RPC slots", () => {
       getBlockHeight: async () => 111,
     };
     const originals = Object.fromEntries(Object.keys(mocked).map((name) => [name, connection[name]]));
+    const priorPassword = process.env[PASSWORD_ENV];
+    process.env[PASSWORD_ENV] = generateWalletPassword();
     Object.assign(connection, mocked);
     try {
       await check(() => service.recycleSolUnderLock(1, options.force ?? false, async () => {}), {
         writes, tokenReads, get balanceReads() { return balanceReads; },
         get solSends() { return solSends; }, get closeSends() { return closeSends; },
       });
+      if (writes.length) {
+        assert.deepEqual(openWalletKeypair("pool", address, writes[0].privateKey, { allowLegacy: false }).secretKey, keypair.secretKey);
+      }
     } finally {
       Object.assign(connection, originals);
+      if (priorPassword === undefined) delete process.env[PASSWORD_ENV];
+      else process.env[PASSWORD_ENV] = priorPassword;
     }
   }
 
@@ -397,7 +413,7 @@ describe("executeSwap wallet source selection", () => {
 
   function mockService(walletsExist = false, hasAssignments = false) {
     const boss = Keypair.generate();
-    const executeData = { line: 1, eid: 20, privateKey: bs58.encode(boss.secretKey), walletsExist };
+    const executeData = { line: 1, eid: 20, bossAddress: boss.publicKey.toBase58(), privateKey: bs58.encode(boss.secretKey), walletsExist };
     const service = Object.create(ExecuteSwap.prototype);
     const assertLock = async () => {};
     service.ctx = { model: { ExecuteWallet: { exists: () => ({ read: async () => hasAssignments }) } } };

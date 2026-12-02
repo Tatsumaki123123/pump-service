@@ -1,3 +1,5 @@
+const { encryptedPrivateKeyField, stripPrivateKey } = require("../utils/executeWalletCrypto");
+
 module.exports = (app) => {
   const mongoose = app.mongoose;
   const Schema = mongoose.Schema;
@@ -10,7 +12,7 @@ module.exports = (app) => {
         get: (value) => (value == null ? value : Number(value)),
       },
       bossAddress: { type: String, unique: true },
-      privateKey: { type: String },
+      privateKey: encryptedPrivateKeyField(),
       active: { type: Boolean, default: false },
       createTime: { type: Date },
       walletsExist: { type: Boolean, default: false },
@@ -29,7 +31,7 @@ module.exports = (app) => {
       transferLastValidBlockHeight: { type: Number },
       transferTransaction: { type: String, select: false },
     },
-    { toJSON: { getters: true }, toObject: { getters: true } },
+    { toJSON: { getters: true, transform: stripPrivateKey }, toObject: { getters: true, transform: stripPrivateKey } },
   );
 
   ExecuteDataSchema.index({ createTime: 1, eid: 1 });
