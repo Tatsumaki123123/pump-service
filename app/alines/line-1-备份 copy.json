@@ -6,31 +6,24 @@
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isJup": false,
-        "isTrogan": false,
-        "buyAmount": 1.75
-      }
+      "buyStages": [
+        { "stage": 1, "amount": 1.75, "isJup": false, "isTrogan": false }
+      ]
     },
     {
       "transferAmount": 2,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "secondBuy": {
-        "enable": true,
-        "isJup": false,
-        "isTrogan": false,
-        "buyAmount": 1.43
-      }
+      "buyStages": [
+        { "stage": 3, "amount": 1.43, "isJup": false, "isTrogan": false }
+      ]
     }
   ],
   "firstWallet": {
     "address": "Hx26qyRVpsUig1uDju54g93HoXhY3j1k6AxX6VJXbNWY",
-    "buyAmount": 0.00102,
+    "buyStages": [{ "stage": 2, "amount": 0.00102 }],
     "position": "after",
-    "type": "multiBuy",
     "isAve": false,
     "isBundle": false
   },
@@ -54,7 +47,7 @@
   "autoStep": [
     {
       "method": "buy",
-      "type": "first",
+      "type": "stage1",
       "sleep": 1
     },
     {

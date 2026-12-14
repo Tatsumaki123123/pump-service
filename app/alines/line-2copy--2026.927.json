@@ -6,39 +6,21 @@
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": false,
-        "isAxiom": true,
-        "isTragon": false,
-        "buyAmount": 0.6
-      }
+      "buyStages": [{ "stage": 1, "amount": 0.6, "isDflow": false, "isAxiom": true, "isTragon": false }]
     },
     {
       "transferAmount": 3,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": false,
-        "isTragon": false,
-        "isAxiom": true,
-        "buyAmount": 2.3
-      }
+      "buyStages": [{ "stage": 1, "amount": 2.3, "isDflow": false, "isTragon": false, "isAxiom": true }]
     },
     {
       "transferAmount": 5,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": false,
-        "isTragon": false,
-        "isAxiom": true,
-        "buyAmount": 4.15
-      },
+      "buyStages": [{ "stage": 1, "amount": 4.15, "isDflow": false, "isTragon": false, "isAxiom": true }],
       "firstSell": {
         "enable": true,
         "setRatio": 1
@@ -47,9 +29,8 @@
   ],
   "firstWallet": {
     "address": "Hx26qyRVpsUig1uDju54g93HoXhY3j1k6AxX6VJXbNWY",
-    "buyAmount": 0.12,
+    "buyStages": [{ "stage": 1, "amount": 0.12 }],
     "position": "before",
-    "type": "firstBuy",
     "isAve": false,
     "isBundle": true
   },
@@ -73,7 +54,7 @@
   "autoStep": [
     {
       "method": "buy",
-      "type": "first",
+      "type": "stage1",
       "sleep": 1
     }
   ],

@@ -42,14 +42,16 @@ function fixture(walletConfig, extra = {}) {
 
 function firstWallet(fields = {}) {
   const keypair = Keypair.generate();
-  return { address: keypair.publicKey.toBase58(), privateKey: bs58.encode(keypair.secretKey), buyAmount: 0.03, ...fields };
+  return { address: keypair.publicKey.toBase58(), privateKey: bs58.encode(keypair.secretKey), ...fields };
 }
 
 describe("executeSwap numbered buy stages", () => {
   it("validates stage range, required amounts, repetition, and format exclusivity", () => {
     const { service } = fixture([]);
-    const validStage = { stage: 10, buyAmount: [0.01, 0.02], buyTimes: 2 };
-    service.validateWalletBuyStages([{ buyStages: [validStage, { stage: 1, buyAmount: 0.01 }] }, { buyStages: [] }, { firstBuy: true }]);
+    const validStage = { stage: 10, amount: [0.01, 0.02], buyTimes: 2 };
+    service.validateWalletBuyStages([{ buyStages: [validStage, { stage: 1, amount: 0.01 }] }, { buyStages: [] }, { firstSell: true }]);
+    assert.deepEqual(service.readFirstWalletBuyStages({ buyStages: [validStage] }), [validStage]);
+    assert.throws(() => service.readFirstWalletBuyStages({ type: "stage1" }), /inside buyStages/);
     const invalid = [
       [{ buyStages: null }, /must be an array/],
       [{ buyStages: [null] }, /must be an object/],
@@ -57,31 +59,37 @@ describe("executeSwap numbered buy stages", () => {
       [{ buyStages: [{ ...validStage, stage: 11 }] }, /integer from 1 to 10/],
       [{ buyStages: [{ ...validStage, stage: "1" }] }, /integer from 1 to 10/],
       [{ buyStages: [{ ...validStage, enable: true }] }, /enable is not supported/],
-      [{ buyAmount: 0.5, buyStages: [{ stage: 10 }] }, /buyAmount is required/],
-      [{ buyStages: [{ ...validStage, buyAmount: [] }] }, /buyAmount is required/],
-      [{ buyStages: [{ ...validStage, buyAmount: [0.01, 0] }] }, /buyAmount is required/],
-      [{ buyStages: [{ ...validStage, buyAmount: "0.01" }] }, /buyAmount is required/],
+      [{ buyStages: [{ stage: 10 }] }, /amount is required/],
+      [{ buyStages: [{ ...validStage, amount: [] }] }, /amount is required/],
+      [{ buyStages: [{ ...validStage, amount: [0.01, 0] }] }, /amount is required/],
+      [{ buyStages: [{ ...validStage, amount: "0.01" }] }, /amount is required/],
+      [{ buyStages: [{ stage: 1, buyAmount: 0.01 }] }, /buyAmount is no longer supported/],
+      [{ buyStages: [{ ...validStage, buyAmount: 0.01 }] }, /buyAmount is no longer supported/],
+      [{ buyAmount: 0.5 }, /buyAmount is no longer supported/],
       [{ buyStages: [{ ...validStage, buyTimes: 1.5 }] }, /integer from 1 to 100/],
       [{ buyStages: [{ ...validStage, buyTimes: 101 }] }, /integer from 1 to 100/],
-      [{ buyStages: [validStage], firstBuy: false }, /cannot be combined/],
+      ...["firstBuy", "multiBuy", "secondBuy", "thirdBuy"].flatMap((key) => [
+        [{ [key]: true }, /is no longer supported/],
+        [{ buyStages: [validStage], [key]: false }, /is no longer supported/],
+      ]),
     ];
     for (const [config, error] of invalid) {
       assert.throws(() => service.validateWalletBuyStages([config]), error);
     }
   });
 
-  it("selects stage10 for only the requested wallet and builds distinct transactions for equal buys", async () => {
+  it("uses only stage 1 of the requested wallet and builds distinct transactions for equal buys", async () => {
     const { service, wallets, sent, marked } = fixture([
-      { buyAmount: 1, isPardre: true, buyStages: [
-        { stage: 1, buyAmount: 0.02 },
-        { stage: 10, buyAmount: 0.01, buyTimes: 2, isAxiom: true, isPadre: false, slippage: 0.01, address: "not-the-wallet" },
+      { isPardre: true, buyStages: [
+        { stage: 10, amount: 0.02 },
+        { stage: 1, amount: 0.01, buyTimes: 2, isAxiom: true, isPadre: false, slippage: 0.01, address: "not-the-wallet" },
       ] },
-      { buyStages: [{ stage: 10, buyAmount: 5 }] },
+      { buyStages: [{ stage: 1, amount: 5 }] },
     ], { slippage: 0.07 });
-    assert.equal(await service.buyTokenByWallet("tid", wallets[0].address, "stage10"), true);
+    assert.equal(await service.buyTokenByWallet("tid", wallets[0].address), true);
     assert.equal(sent.length, 1);
     const [, orders, type, options] = sent[0];
-    assert.equal(type, "stage10");
+    assert.equal(type, "stage1");
     assert.equal(options.batchPlatform, "jito");
     assert.equal(orders.length, 2);
     for (const order of orders) {
@@ -107,14 +115,14 @@ describe("executeSwap numbered buy stages", () => {
   });
 
   it("splits a repeat count larger than the bundle limit without dropping orders", async () => {
-    const { service, sent } = fixture([{ buyStages: [{ stage: 10, buyAmount: 0.01, buyTimes: 7 }] }]);
+    const { service, sent } = fixture([{ buyStages: [{ stage: 10, amount: 0.01, buyTimes: 7 }] }]);
     await service.buyToken("tid", "stage10");
     assert.deepEqual(sent.map(([, orders]) => orders.length), [5, 2]);
     assert.equal(new Set(sent.flatMap(([, orders]) => orders.map((order) => order.buyOrderId))).size, 7);
   });
 
   it("keeps repeat signatures distinct in all four adapters with fully mocked RPC and quotes", async () => {
-    const { service, wallets } = fixture([{ buyStages: [{ stage: 10, buyAmount: 0.01, buyTimes: 2, isJup: true }] }]);
+    const { service, wallets } = fixture([{ buyStages: [{ stage: 10, amount: 0.01, buyTimes: 2, isJup: true }] }]);
     const tokenMint = Keypair.generate().publicKey;
     const tip = Keypair.generate().publicKey;
     const recipient = Keypair.generate().publicKey;
@@ -163,11 +171,11 @@ describe("executeSwap numbered buy stages", () => {
     }
   });
 
-  it("dispatches mixed all in numeric order, including a bundled first wallet in its own stage", async () => {
-    const extra = firstWallet({ type: "stage10", position: "after" });
+  it("dispatches all in numeric order, including a bundled first wallet in its own stage", async () => {
+    const extra = firstWallet({ buyStages: [{ stage: 10, amount: 0.015, isAxiom: true }], position: "after" });
     const { service, wallets, sent, status } = fixture([
-      { buyStages: [{ stage: 10, buyAmount: 0.03 }, { stage: 1, buyAmount: 0.01 }] },
-      { buyAmount: 0.02, multiBuy: true },
+      { buyStages: [{ stage: 10, amount: 0.03 }, { stage: 1, amount: 0.01 }] },
+      { buyStages: [{ stage: 2, amount: 0.02 }] },
       { buyStages: [] },
     ], { needFirstWallet: true, firstWallet: extra });
     assert.equal(await service.buyToken("tid", "all"), true);
@@ -176,12 +184,14 @@ describe("executeSwap numbered buy stages", () => {
       ["stage2", [wallets[1].address]],
       ["stage10", [wallets[0].address, extra.address]],
     ]);
+    assert.equal(sent[2][1][1].buyAmount, 0.015);
+    assert.equal(sent[2][1][1].isAxiom, true);
     assert.equal(status[0][1].buyStatus, "all");
   });
 
-  it("matches legacy firstWallet aliases and keeps independent before/after dispatch", async () => {
-    const extra = firstWallet({ type: "first", isBundle: false });
-    const { service, wallets, lineData, sent } = fixture([{ buyStages: [{ stage: 1, buyAmount: 0.01 }] }], {
+  it("keeps independent before/after dispatch for a configured firstWallet", async () => {
+    const extra = firstWallet({ buyStages: [{ stage: 1, amount: 0.03 }], isBundle: false });
+    const { service, wallets, lineData, sent } = fixture([{ buyStages: [{ stage: 1, amount: 0.01 }] }], {
       needFirstWallet: true, firstWallet: extra,
     });
     // Suppress the existing standalone pacing delay; all dispatches remain mocked.
@@ -198,40 +208,86 @@ describe("executeSwap numbered buy stages", () => {
     assert.equal(sent[1][3].waitForLanding, false);
   });
 
-  it("preserves plain legacy all and matches numeric aliases on legacy wallets", async () => {
-    const { service, wallets, sent } = fixture([{ buyAmount: 0.01, firstBuy: true, thirdBuy: true }]);
-    await service.buyToken("tid", "all");
-    assert.equal(sent[0][2], "all");
-    assert.deepEqual(sent[0][1].map((wallet) => service.getWalletBuyType(wallet)), ["first", "third"]);
-    await service.buyTokenByWallet("tid", wallets[0].address, "all");
-    assert.equal(sent[1][1].length, 1);
-    assert.equal(sent[1][2], "");
-    await service.buyToken("tid", "stage4");
-    assert.equal(sent[2][2], "stage4");
-    assert.equal(sent[2][1][0].thirdBuy, true);
+  it("rejects removed configs at runtime without dispatching and keeps short request aliases", async () => {
+    const { service, wallets, lineData, sent } = fixture([{ firstBuy: true }]);
+    await assert.rejects(() => service.buyToken("tid", "all"), /firstBuy is no longer supported/);
+    await assert.rejects(() => service.buyTokenByWallet("tid", wallets[0].address), /firstBuy is no longer supported/);
+    assert.deepEqual(sent, []);
+    lineData.walletConfig[0] = { buyStages: [{ stage: 4, amount: 0.01 }] };
+    await service.buyToken("tid", "third");
+    assert.equal(sent[0][2], "stage4");
   });
 
-  it("prevalidates arrays and sends single-wallet stages in request order through the controller", async () => {
-    const { service, wallets, sent } = fixture([{ buyStages: [
-      { stage: 1, buyAmount: 0.01 }, { stage: 10, buyAmount: 0.02 },
+  it("accepts numeric stage, stage arrays in request order, and all through the buy endpoint", async () => {
+    const { service, sent } = fixture([{ buyStages: [
+      { stage: 1, amount: 0.01 }, { stage: 10, amount: 0.02 },
     ] }]);
     const controller = Object.create(Controller.prototype);
-    controller.ctx = { request: { body: { tid: "tid", type: ["stage10", "stage1"], walletAddress: wallets[0].address } },
-      service: { executeSwap: service } };
+    const body = { tid: "tid", stage: 1 };
+    controller.ctx = { request: { body }, service: { executeSwap: service } };
     await controller.buyToken();
     assert.deepEqual(controller.ctx.body, { code: 0, data: true });
-    assert.deepEqual(sent.map(([, , type]) => type), ["stage10", "stage1"]);
-    controller.ctx.request.body.type = "stage10";
+    body.stage = [10, 1];
     await controller.buyToken();
-    assert.equal(sent[2][2], "stage10");
-    for (const types of [["stage10", "stage11"], ["first", "stage1"], ["all", "stage10"], ["stage10", ["stage1"]], []]) {
-      await assert.rejects(() => service.buyTokenArr("tid", types), { status: 400 });
+    body.stage = "all";
+    await controller.buyToken();
+    assert.deepEqual(sent.map(([, , type]) => type), ["stage1", "stage10", "stage1", "stage1", "stage10"]);
+  });
+
+  it("rejects missing, invalid or duplicate stages and legacy type before dispatch", async () => {
+    const { service, sent } = fixture([{ buyStages: [{ stage: 1, amount: 0.01 }] }]);
+    const controller = Object.create(Controller.prototype);
+    const body = { tid: "tid" };
+    controller.ctx = { request: { body }, service: { executeSwap: service } };
+    await assert.rejects(() => controller.buyToken(), { status: 400 });
+    for (const stage of [0, 11, 1.5, "1", "stage1", "first", null, true, {}, [], [1, 11], [1, 1], [1, "all"], [[1]]]) {
+      body.stage = stage;
+      await assert.rejects(() => controller.buyToken(), { status: 400 });
     }
-    assert.equal(sent.length, 3);
+    body.stage = 1;
+    body.type = "stage1";
+    await assert.rejects(() => controller.buyToken(), { status: 400, message: /use stage instead of type/ });
+    delete body.stage;
+    await assert.rejects(() => controller.buyToken(), { status: 400, message: /use stage instead of type/ });
+    assert.deepEqual(sent, []);
+  });
+
+  it("rejects single-wallet requests for other stages, all, arrays, or a wallet without stage 1", async () => {
+    const { service, wallets, sent } = fixture([
+      { buyStages: [{ stage: 1, amount: 0.01 }, { stage: 10, amount: 0.02 }] },
+      { buyStages: [{ stage: 10, amount: 0.03 }] }, {},
+    ]);
+    const controller = Object.create(Controller.prototype);
+    const body = { tid: "tid", walletAddress: wallets[0].address };
+    controller.ctx = { request: { body }, service: { executeSwap: service } };
+    for (const stage of [10, "all", "1", "stage1", null, [1, 10], [1]]) {
+      body.stage = stage;
+      await assert.rejects(() => controller.buyToken(), { status: 400, message: /only supports stage: 1/ });
+    }
+    delete body.stage;
+    body.type = "stage1";
+    await assert.rejects(() => controller.buyToken(), { status: 400, message: /use stage instead of type/ });
+    await assert.rejects(() => service.buyTokenArr("tid", ["stage1"], wallets[0].address), {
+      status: 400, message: /only supports stage1/,
+    });
+    delete body.type;
+    body.stage = 1;
+    for (const address of [wallets[1].address, wallets[2].address, Keypair.generate().publicKey.toBase58()]) {
+      body.walletAddress = address;
+      await assert.rejects(() => controller.buyToken(), { status: 400, message: /stage 1 in buyStages/ });
+    }
+    body.walletAddress = "";
+    await assert.rejects(() => controller.buyToken(), { status: 400, message: /walletAddress/ });
+    assert.deepEqual(sent, []);
+    body.walletAddress = wallets[0].address;
+    await controller.buyToken();
+    body.stage = 1;
+    await controller.buyToken();
+    assert.deepEqual(sent.map(([, orders, type]) => [type, orders[0].buyAmount]), [["stage1", 0.01], ["stage1", 0.01]]);
   });
 
   it("stops when a stage dispatch fails and does not record an all-success status", async () => {
-    const { service, sent, status } = fixture([{ buyStages: [{ stage: 1, buyAmount: 0.01 }, { stage: 10, buyAmount: 0.01 }] }]);
+    const { service, sent, status } = fixture([{ buyStages: [{ stage: 1, amount: 0.01 }, { stage: 10, amount: 0.01 }] }]);
     service.ctx.service.pumpAMM.batchBuyToken = async (...args) => {
       sent.push(args[2]);
       throw new Error("mock send failed");
@@ -243,16 +299,16 @@ describe("executeSwap numbered buy stages", () => {
 
   it("shows new amounts without falling back to a wallet-level amount", async () => {
     const { service } = fixture([
-      { buyAmount: 2, buyStages: [{ stage: 10, buyAmount: [0.02, 0.03] }, { stage: 1, buyAmount: 0.01 }] },
-      { buyAmount: 1, buyStages: [] },
-      { buyAmount: 0.01, secondBuy: { enable: true, buyAmount: 0.04 } },
+      { buyStages: [{ stage: 10, amount: [0.02, 0.03] }, { stage: 1, amount: 0.01 }] },
+      { buyStages: [] },
+      { firstSell: true },
     ]);
     const original = connection.getBalance;
     connection.getBalance = async () => 100_000_000;
     try {
       const rows = await service.getWalletsWithBalance(1);
       assert.deepEqual(rows.map(({ buyAmount, buyAmountArr, balance }) => [buyAmount, buyAmountArr, balance]), [
-        [0.03, [0.01, 0.02, 0.03], 0.1], [0, [], 0.1], [0.04, [0.01], 0.1],
+        [0.03, [0.01, 0.02, 0.03], 0.1], [0, [], 0.1], [0, [], 0.1],
       ]);
     } finally {
       connection.getBalance = original;

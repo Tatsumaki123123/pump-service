@@ -62,7 +62,7 @@ ExecuteWallet          ExecuteToken
 
 线路数据保存在 `ExecuteLine`。其中最重要的是：
 
-- `walletConfig`：与按 `wid`、`_id` 排序的活动执行钱包按下标对应。`transferAmount` 用于补款；买入推荐使用 `buyStages`，旧阶段字段仍兼容。
+- `walletConfig`：与按 `wid`、`_id` 排序的活动执行钱包按下标对应。`transferAmount` 用于补款；买入只使用 `buyStages`。
 - `slippage`：可选的线路级滑点，小数比例（例如 `0.2` 表示 20%），配置后覆盖钱包、阶段和 `firstWallet` 的滑点；未配置时使用各交易服务默认值。
 - `firstWallet` / `needFirstWallet`：可选的额外首个钱包。`position` 决定放在主钱包之前还是之后，`type` 决定它参与哪个买入阶段。
 - `sourceWeb` 和 `groupSort`：决定代币列表从 Debot 还是 Ave 获取，以及筛选条件。
@@ -266,38 +266,39 @@ pending --买入成功--> buy --全部卖出--> sell
 
 ### 3.6 买入：从 `ExecuteToken` 选择钱包并路由到 AMM
 
-入口：`POST /v1/execute/buyToken`，必传 `tid`、`type`，可选 `walletAddress`。
+入口：`POST /v1/execute/buyToken`。批量买入传 `tid` 和 `stage`；单钱包买入传 `tid` 和 `walletAddress`，`stage` 可省略（默认 `1`）。买入接口不再接受 `type`。
 
-新版 `walletConfig` 中单个钱包的示例：
+`walletConfig` 中单个钱包的示例：
 
 ```json
 {
-  "transferAmount": 0.1,
+  "transferAmount": 0.3,
   "buyStages": [
-    { "stage": 1, "isAxiom": true, "buyAmount": 0.01 },
-    { "stage": 10, "buyTimes": 2, "buyAmount": 0.01 }
+    { "stage": 1, "amount": 0.1, "isAxiom": true },
+    { "stage": 10, "amount": 0.01, "buyTimes": 2 }
   ]
 }
 ```
 
-- `stage` 是 `1–10` 的整数，允许跳号，在同一钱包内不能重复。存在即启用，不支持 `enable`；删除该条目即可停用，`[]` 表示该钱包不参与买入。
-- 每个阶段必须显式配置 `buyAmount`（SOL），不继承钱包级金额。接受正数或非空正数数组；数组表示随机选一个候选金额，不是多个阶段。`buyTimes` 默认 `1`，允许 `1–100` 的整数，同一阶段按选定金额生成相应笔数。`isAxiom` 等仍是阶段选项，线路滑点仍优先。
-- 旧配置不必迁移；旧名 `first`、`multi`、`second`、`third` 分别与 `stage1`、`stage2`、`stage3`、`stage4` 指向同一编号。不同钱包可分别使用新旧格式，同一个钱包不可同时填写 `buyStages` 和旧的 `*Buy` 字段。
-- 钱包余额接口对新版返回阶段金额候选 `buyAmountArr`，`buyAmount` 为最大单笔候选金额（空阶段为 `0`），不是整轮预算或手续费估算。
+- `stage` 是 `1–10` 的整数，允许跳号，同一钱包内不能重复。存在即启用，不支持 `enable`；省略 `buyStages` 或配置 `[]` 表示不参与买入。
+- `amount` 必填，单位为 SOL。可用正数或非空正数数组；数组会为当前钱包和阶段随机选一个候选金额。`buyTimes` 默认 `1`，允许 `1–100` 的整数，重复订单使用该次选定金额。`isAxiom` 等阶段选项及线路滑点优先规则保留。
+- 旧的 `firstBuy`、`multiBuy`、`secondBuy`、`thirdBuy` 配置按原阶段编号迁移为 `1`、`2`、`3`、`4`。旧阶段为关闭状态时直接省略；`buyAmount` 改为阶段内的 `amount`，不再继承钱包级金额。数据库已有配置需在部署前迁移。
+- 钱包余额接口的响应字段保持 `buyAmountArr`（所有阶段金额候选）和 `buyAmount`（最大单笔候选；无阶段为 `0`），不是配置字段，也不是整轮预算。
 
 请求方式：
 
-- `{ "tid": "任务编号", "type": "stage10" }`：仅执行第 10 阶段；附带 `walletAddress` 时仅执行该活动钱包的指定阶段。
-- `{ "tid": "任务编号", "type": ["stage10", "stage1"] }`：按请求顺序执行，可附带 `walletAddress`。不允许重复阶段（包括新旧别名指向同一编号）或把 `all` 与其他阶段混用。
-- `{ "tid": "任务编号", "type": "all" }`：有新版阶段参与时按编号升序执行，跳过未配置的阶段；纯旧线路保持原 AMM 路径。指定钱包且使用旧配置时，`all` 保留原有的首个命中阶段单笔行为。
+- `{ "tid": "任务编号", "stage": 1 }`：批量执行第 1 阶段。阶段编号用 `1–10` 的数字，不接受 `"1"`、`"stage1"` 或 `"first"` 等字符串。
+- `{ "tid": "任务编号", "stage": [10, 1] }`：按请求顺序批量执行。阶段不能重复，数组内只接受整数。
+- `{ "tid": "任务编号", "stage": "all" }`：按编号升序批量执行已配置的阶段。
+- `{ "tid": "任务编号", "walletAddress": "活动钱包地址", "stage": 1 }`：只按目标钱包的第 1 阶段买入。`stage` 可省略；目标钱包没配置第 1 阶段，或传入其他阶段、`"all"`、数组，均返回 `400`。
 
-额外的 `firstWallet` 可用 `type: "stage10"` 或旧阶段名，不属于 `walletAddress` 指定的普通活动钱包。批量买入时按匹配阶段和 `position` 插入；`isBundle=false` 时使用现有独立发送流程。各阶段仍使用原 AMM（Raydium CPMM、Raydium LaunchLab、Pump AMM 或 Pump.fun）。`autoSwap` 仍只请求 `first`（第 1 阶段），卖出格式不变。
+启用额外的 `firstWallet` 时也使用 `firstWallet.buyStages`，不再配置买入用的顶层 `type` 或 `buyAmount`。它只加入批量买入，按匹配阶段和 `position` 插入；`isBundle=false` 时使用独立发送流程。各阶段继续使用原 AMM。`autoSwap` 只请求 `stage1`。
 
 批量请求成功后更新 `status=buy`、`buyStatus` 和 `buyStartTime`。阶段之间不保证原子性；后续阶段失败不会回滚前面已提交的交易。发送结果未知时先核对原交易，不要直接重发整组。
 
 ### 3.7 卖出：分阶段卖出或全部卖出
 
-入口：`POST /v1/execute/sellToken`，参数包括 `tid`、`type`、可选 `percent`。
+入口：`POST /v1/execute/sellToken`，批量卖出继续使用 `tid`、`type` 和可选 `percent`。指定 `walletAddress` 时只全量卖出该钱包持有的指定代币，不要求 `buyStages`；`type` 可省略，`percent` 省略或填 `100`，其他比例报错。
 
 1. 读取 `ExecuteToken` 和线路钱包。
 2. `getWalletsWithSellConfig` 根据阶段配置和 `percent` 计算卖出钱包及 `sellRatio`。

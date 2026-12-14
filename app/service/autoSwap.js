@@ -90,11 +90,11 @@ class AutoSwap extends Service {
       return;
     }
 
-    // 2. buy first
+    // 2. buy stage 1
     const res2 = await retryAsync(async () => {
       return await ctx.service.executeSwap.buyToken(
         this.tokenInfo.tid,
-        "first"
+        "stage1"
       );
     }, 10);
     console.log(chalk.green("Buy token:", res2));

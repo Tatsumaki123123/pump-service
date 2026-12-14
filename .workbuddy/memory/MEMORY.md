@@ -1,0 +1,4 @@
+# 项目约定
+
+- 买入配置只用 `buyStages: [{ stage, amount, ... }]`（含 `firstWallet`）。`amount` 为 SOL、必填；不使用 `enable`、旧 `*Buy` 或配置字段 `buyAmount`。旧阶段迁移顺序：`firstBuy` → 1，`multiBuy` → 2，`secondBuy` → 3，`thirdBuy` → 4。余额接口仍用 `buyAmount` / `buyAmountArr` 表达派生值。
+- `POST /v1/execute/buyToken` 传 `stage`（数字 1–10、整数阶段数组或 `"all"`），不接受旧 `type`。指定 `walletAddress` 时 `stage` 可省略或显式传 1，只使用目标活动钱包的第 1 阶段；缺失该配置则报错。指定钱包的卖出按 100% 全量卖出，不依赖 `buyStages`；批量卖出保持原规则。

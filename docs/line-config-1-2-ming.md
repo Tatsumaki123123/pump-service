@@ -17,7 +17,7 @@
 
 1. 从 Ave 获取 `stonk_out_new` 分类中最近两天的代币。
 2. 生成两个执行钱包，每个钱包充值 4 SOL。
-3. 两个钱包都执行 `firstBuy`，分别买入 1.85 SOL 和 2.95 SOL。
+3. 两个钱包都执行 `stage1` 买入，分别买入 1.85 SOL 和 2.95 SOL。
 4. 买入优先使用 DFlow，并追加 Trogan 代理提示指令。
 5. 第二个钱包额外支持 `firstSell` 全量卖出。
 6. 用 Ave 关注数和线路机器人持仓过滤代币。
@@ -26,7 +26,7 @@
 
 `walletConfig` 有两个元素，因此正常批次会生成两个 `ExecuteWallet`。配置和实际行为如下：
 
-| 钱包 | 充值金额 | `firstBuy` 买入额 | 买入路由 | `firstSell` |
+| 钱包 | 充值金额 | `stage1` 买入额 | 买入路由 | `firstSell` |
 | --- | ---: | ---: | --- | --- |
 | `walletConfig[0]` | 4 SOL | 1.85 SOL | DFlow + Trogan | 未配置 |
 | `walletConfig[1]` | 4 SOL | 2.95 SOL | DFlow + Trogan | 100% |
@@ -72,19 +72,16 @@
 
 当前批量 DFlow 买入默认使用 `0.05`（5%），用于容纳并发交易造成的报价变化，也可用 `DFLOW_BATCH_SLIPPAGE` 调整。`DFLOW_MAX_SLIPPAGE_BPS` 默认是 `10000`（100%），因此线路配置 `0.2`（20%）可以正常传给 DFlow；部署仍可用该环境变量设置更严格的上限。`DFLOW_MAX_PRICE_IMPACT_PCT` 默认基线是 `10`（10%），实际报价允许的最大价格冲击会取该基线和线路滑点百分比的较大值。例如线路滑点为 `0.15` 时，报价价格冲击低于 15% 不会因这条保护被拒绝。超过阈值时不会构造交易。注意 `priceImpactPct` 是报价相对池中间价的预估冲击，不是交易执行时的滑点；放行高冲击报价仍可能产生较大实际损失。
 
-### 2.5 `firstBuy`
+### 2.5 `buyStages`
 
 ```json
 {
-  "enable": true,
-  "isDflow": true,
-  "isTragon": true,
-  "buyAmount": 1.85
+  "buyStages": [{ "stage": 1, "amount": 1.85, "isDflow": true, "isTragon": true }]
 }
 ```
 
-- `enable=true`：钱包参加 `first` 买入阶段。
-- `buyAmount`：买入使用的 SOL 数量，不是 token 数量。
+- `stage: 1`：钱包参加 `stage1` 买入阶段；条目存在即启用，无需 `enable`。
+- `amount`：买入使用的 SOL 数量，不是 token 数量。
 - `isDflow=true`：在支持该标志的 AMM service 中使用 DFlow 买入指令。
 - `isTragon=true`：追加 Trogan 代理提示指令。
 
@@ -101,7 +98,7 @@ POST /v1/execute/buyToken
 ```json
 {
   "tid": 1234567890,
-  "type": "first"
+  "stage": 1
 }
 ```
 
@@ -165,9 +162,8 @@ DFlow swap + Trogan proxy tip
 | 字段 | 值 | 说明 |
 | --- | --- | --- |
 | `address` | `Hx26...VJXbNWY` | 外部指定钱包地址 |
-| `buyAmount` | `0.12` SOL | 首钱包买入金额 |
+| `buyStages` | `[{"stage":1,"amount":0.12}]` | 首钱包参加 `stage1`，买入金额为 0.12 SOL |
 | `position` | `before` | 启用时放在主钱包之前 |
-| `type` | `firstBuy` | 参加 first 买入阶段 |
 | `isAve` | `false` | 不走 Ave 专用代理买入分支 |
 | `isBundle` | `true` | 启用时作为 bundle 钱包处理 |
 | `needFirstWallet` | `false` | 当前实际生效的开关 |
@@ -180,7 +176,7 @@ DFlow swap + Trogan proxy tip
 
 如果以后改为 `needFirstWallet=true`：
 
-1. `firstWallet` 会在 `firstBuy` 阶段插入两个主钱包之前；
+1. `firstWallet` 会在批量买入的 `stage1` 阶段插入两个主钱包之前；
 2. `position="before"` 会让它排在主钱包前面；
 3. `isBundle=true` 会使它按 bundle 钱包处理；
 4. 数据库中的 `firstWallet` 必须有可用的 `privateKey`。
@@ -265,17 +261,17 @@ Bot has to many token
 ```json
 {
   "method": "buy",
-  "type": "first",
+  "type": "stage1",
   "sleep": 1
 }
 ```
 
-从配置命名看，它表示执行一次 `first` 买入，然后等待 1 个时间单位。
+从配置命名看，它表示执行一次 `stage1` 买入，然后等待 1 个时间单位。
 
 但当前项目没有发现消费 `ExecuteLine.autoStep` 的执行器：
 
 - `/v1/execute/autoSwap` 只读写 `autoSwap` 开关；
-- `autoSwap.js` 使用硬编码的 `check -> buy first -> wait -> sell multi -> sell all -> close` 流程；
+- `autoSwap.js` 使用硬编码的 `check -> buy stage1 -> wait -> sell multi -> sell all -> close` 流程；
 - `autoStep` 目前只会被线路配置读写接口保存和返回。
 
 因此，当前 `autoStep` 不会自动触发买入，也不会改变 `autoSwap` 的执行顺序。
@@ -295,7 +291,7 @@ checkToken(token, eid)
         v
 ExecuteToken(status=pending)
         |
-        | buyToken(type=first)
+        | buyToken(stage=1)
         v
 钱包 0: DFlow 买入 1.85 SOL + Trogan 指令
 钱包 1: DFlow 买入 2.95 SOL + Trogan 指令

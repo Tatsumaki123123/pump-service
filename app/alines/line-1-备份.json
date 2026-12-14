@@ -6,58 +6,37 @@
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isTrogan": true,
-        "buyAmount": 0.33
-      },
-      "thirdBuy": {
-        "enable": true,
-        "buyAmount": 0.715,
-        "isGmgn": true,
-        "isAve": false
-      }
+      "buyStages": [
+        { "stage": 1, "amount": 0.33, "isTrogan": true },
+        { "stage": 4, "amount": 0.715, "isGmgn": true, "isAve": false }
+      ]
     },
     {
       "transferAmount": 0.5,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "multiBuy": {
-        "enable": true,
-        "isAxiom": true,
-        "buyAmount": 0.045
-      }
+      "buyStages": [{ "stage": 2, "amount": 0.045, "isAxiom": true }]
     },
     {
       "transferAmount": 0.5,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "secondBuy": {
-        "enable": true,
-        "buyAmount": 0.06,
-        "isTrogan": true
-      }
+      "buyStages": [{ "stage": 3, "amount": 0.06, "isTrogan": true }]
     },
     {
       "transferAmount": 1.5,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "thirdBuy": {
-        "enable": true,
-        "buyAmount": 0.775,
-        "isGmgn": true,
-        "isAve": false
-      }
+      "buyStages": [{ "stage": 4, "amount": 0.775, "isGmgn": true, "isAve": false }]
     }
   ],
   "firstWallet": {
     "address": "Hx26qyRVpsUig1uDju54g93HoXhY3j1k6AxX6VJXbNWY",
-    "buyAmount": 0.01,
+    "buyStages": [{ "stage": 4, "amount": 0.01 }],
     "position": "after",
-    "type": "thirdBuy",
     "isTrogan": true,
     "isBundle": false
   },
@@ -79,7 +58,7 @@
   "autoStep": [
     {
       "method": "buy",
-      "type": "first",
+      "type": "stage1",
       "sleep": 1
     },
     {

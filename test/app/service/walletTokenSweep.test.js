@@ -281,12 +281,13 @@ describe("wallet token sweep", () => {
     assert.deepEqual(writes, []);
     await save([{ mainWallet: true }, {}]);
     await save([{}, {}]);
-    const staged = [{ mainWallet: true, buyStages: [{ stage: 10, buyAmount: 0.01, buyTimes: 2 }] }, {}];
+    const staged = [{ mainWallet: true, buyStages: [{ stage: 10, amount: 0.01, buyTimes: 2 }] }, {}];
     await save(staged);
-    await assert.rejects(() => save([{ buyAmount: 1, buyStages: [{ stage: 10 }] }]), {
+    await assert.rejects(() => save([{ buyStages: [{ stage: 10 }] }]), {
       status: 400,
-      message: /buyAmount is required/,
+      message: /amount is required/,
     });
+    await assert.rejects(() => save([{ firstBuy: false }]), { status: 400, message: /no longer supported/ });
     assert.deepEqual(writes, [[{ mainWallet: true }, {}], [{}, {}], staged]);
   });
 });

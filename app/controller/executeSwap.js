@@ -108,28 +108,44 @@ class ExecuteSwap extends BaseController {
 
   async buyToken() {
     const { ctx } = this;
-    const { tid, type, walletAddress } = ctx.request.body;
-    if (tid && type) {
-      let res;
-      if (Array.isArray(type)) {
-        res = await ctx.service.executeSwap.buyTokenArr(tid, type, walletAddress);
-      } else if (walletAddress) {
-        res = await ctx.service.executeSwap.buyTokenByWallet(tid, walletAddress, type);
-      } else {
-        res = await ctx.service.executeSwap.buyToken(tid, type);
-      }
-      this.success(res);
-    } else {
-      this.fail("params error");
+    const body = ctx.request.body ?? {};
+    const { tid, stage, walletAddress } = body;
+    if (Object.hasOwn(body, "type")) {
+      throw Object.assign(new Error("Buy requests must use stage instead of type"), { status: 400 });
     }
+    if (!tid) {
+      throw Object.assign(new Error("tid is required"), { status: 400 });
+    }
+
+    const { executeSwap } = ctx.service;
+    if (walletAddress !== undefined) {
+      if (stage !== undefined && stage !== 1) {
+        throw Object.assign(new Error("Single-wallet buy only supports stage: 1"), { status: 400 });
+      }
+      return this.success(await executeSwap.buyTokenByWallet(tid, walletAddress));
+    }
+
+    if (stage === "all") {
+      return this.success(await executeSwap.buyToken(tid, "all"));
+    }
+    const stages = Array.isArray(stage) ? Array.from(stage) : [stage];
+    if (!stages.length || stages.length > 10 ||
+        !stages.every((value) => Number.isInteger(value) && value >= 1 && value <= 10)) {
+      throw Object.assign(new Error("stage must be an integer from 1 to 10, an array of those integers, or all"), { status: 400 });
+    }
+    const types = stages.map((value) => `stage${value}`);
+    const result = Array.isArray(stage)
+      ? await executeSwap.buyTokenArr(tid, types)
+      : await executeSwap.buyToken(tid, types[0]);
+    this.success(result);
   }
 
   async sellToken() {
     const { ctx } = this;
     const { tid, type, walletAddress, percent } = ctx.request.body;
-    if (tid && type) {
+    if (tid && (walletAddress !== undefined || type)) {
       let res;
-      if (walletAddress) {
+      if (walletAddress !== undefined) {
         res = await ctx.service.executeSwap.sellTokenByWallet(
           tid,
           walletAddress,
@@ -466,13 +482,13 @@ class ExecuteSwap extends BaseController {
       const { _id, __v, lineId, ...updateData } = parseData;
       const { walletAdmin, executeSwap } = ctx.service;
       const updatesWalletConfig = Object.hasOwn(updateData, "walletConfig");
-      if (updatesWalletConfig) {
-        walletAdmin.getMainWalletIndex(updateData.walletConfig, 400);
-        try {
-          executeSwap.validateWalletBuyStages(updateData.walletConfig);
-        } catch (error) {
-          ctx.throw(400, error.message);
-        }
+      const updatesFirstWallet = Object.hasOwn(updateData, "firstWallet");
+      if (updatesWalletConfig) walletAdmin.getMainWalletIndex(updateData.walletConfig, 400);
+      try {
+        if (updatesWalletConfig) executeSwap.validateWalletBuyStages(updateData.walletConfig);
+        if (updatesFirstWallet) executeSwap.readFirstWalletBuyStages(updateData.firstWallet);
+      } catch (error) {
+        ctx.throw(400, error.message);
       }
       const update = async (assertLock) => {
         const res = await ctx.model.ExecuteLine.findOne({ lineId: line }).read("primary").lean();

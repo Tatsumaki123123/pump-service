@@ -71,7 +71,7 @@ const {
   setPadreRouteMinFinalOut,
 } = require("../libs/padre");
 const moment = require("moment");
-const { sleep, splitIntoBundles } = require("../utils/utils");
+const { splitIntoBundles } = require("../utils/utils");
 const { getRandomAccount } = require("../utils/slot0trade");
 
 // Avoid submitting dust balances that Pump AMM cannot sell successfully.
@@ -1067,56 +1067,7 @@ class PumpAMM extends Service {
         }
       };
 
-      if (type === "all") {
-        let buyAllObj = {
-          firstBuy: [],
-          multiBuy: [],
-          secondBuy: [],
-          thirdBuy: [],
-        };
-        // 分离 firstWallet 和其他钱包
-        const firstWallets = [];
-        const regularWallets = [];
-
-        wallets.forEach((wallet) => {
-          if (wallet.isFirstWallet) {
-            firstWallets.push(wallet);
-          } else {
-            regularWallets.push(wallet);
-          }
-        });
-
-        regularWallets.forEach((wallet) => {
-          if (wallet.firstBuy) {
-            buyAllObj.firstBuy.push(wallet);
-          } else if (wallet.secondBuy) {
-            buyAllObj.secondBuy.push(wallet);
-          } else if (wallet.multiBuy) {
-            buyAllObj.multiBuy.push(wallet);
-          } else if (wallet.thirdBuy) {
-            buyAllObj.thirdBuy.push(wallet);
-          }
-        });
-
-        // 执行普通钱包，各阶段之间无延迟
-        for (const wallets of Object.values(buyAllObj)) {
-          if (wallets.length > 0) {
-            await func(wallets);
-          }
-        }
-
-        // 如果有 firstWallet，等待 1 个 slot 后执行
-        if (firstWallets.length > 0) {
-          await sleep(0.4); // Solana slot 约 400ms，等待约 1 个区块
-          for (const wallet of firstWallets) {
-            await func([wallet]);
-          }
-        }
-
-        return true;
-      } else {
-        return func(wallets);
-      }
+      return func(wallets);
     } else {
       throw new Error("batchBuyToken: param error");
     }

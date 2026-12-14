@@ -6,48 +6,28 @@
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": true,
-        "isTragon": true,
-        "buyAmount": 0.8
-      }
+      "buyStages": [{ "stage": 1, "amount": 0.8, "isDflow": true, "isTragon": true }]
     },
     {
       "transferAmount": 1,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": true,
-        "isGmgn": true,
-        "buyAmount": 0.7
-      }
+      "buyStages": [{ "stage": 1, "amount": 0.7, "isDflow": true, "isGmgn": true }]
     },
     {
       "transferAmount": 1,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": true,
-        "isTragon": true,
-        "buyAmount": 0.8
-      }
+      "buyStages": [{ "stage": 1, "amount": 0.8, "isDflow": true, "isTragon": true }]
     },
     {
       "transferAmount": 0.5,
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": true,
-        "isGmgn": true,
-        "buyAmount": 0.3
-      },
+      "buyStages": [{ "stage": 1, "amount": 0.3, "isDflow": true, "isGmgn": true }],
       "firstSell": {
         "enable": true,
         "setRatio": 1
@@ -58,12 +38,7 @@
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "firstBuy": {
-        "enable": true,
-        "isDflow": true,
-        "isTragon": true,
-        "buyAmount": 1.1
-      },
+      "buyStages": [{ "stage": 1, "amount": 1.1, "isDflow": true, "isTragon": true }],
       "firstSell": {
         "enable": true,
         "setRatio": 1
@@ -74,12 +49,7 @@
       "limit": 200000,
       "price": 0,
       "fee": 0.00001,
-      "multiBuy": {
-        "enable": true,
-        "isDflow": true,
-        "isTragon": true,
-        "buyAmount": 0.7
-      },
+      "buyStages": [{ "stage": 2, "amount": 0.7, "isDflow": true, "isTragon": true }],
       "firstSell": {
         "enable": true,
         "setRatio": 1
@@ -88,9 +58,8 @@
   ],
   "firstWallet": {
     "address": "Hx26qyRVpsUig1uDju54g93HoXhY3j1k6AxX6VJXbNWY",
-    "buyAmount": 0.12,
+    "buyStages": [{ "stage": 1, "amount": 0.12 }],
     "position": "before",
-    "type": "firstBuy",
     "isAve": false,
     "isBundle": true
   },
@@ -116,7 +85,7 @@
   "autoStep": [
     {
       "method": "buy",
-      "type": "first",
+      "type": "stage1",
       "sleep": 1
     }
   ],

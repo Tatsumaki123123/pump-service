@@ -247,35 +247,7 @@ class RaydiumCpmm extends Service {
         return true;
       };
 
-      if (type === "all") {
-        let buyAllObj = {
-          firstBuy: [],
-          multiBuy: [],
-          secondBuy: [],
-          thirdBuy: [],
-        };
-        wallets.forEach((wallet) => {
-          if (wallet.firstBuy) {
-            buyAllObj.firstBuy.push(wallet);
-          } else if (wallet.multiBuy) {
-            buyAllObj.multiBuy.push(wallet);
-          } else if (wallet.secondBuy) {
-            buyAllObj.secondBuy.push(wallet);
-          } else if (wallet.thirdBuy) {
-            buyAllObj.thirdBuy.push(wallet);
-          }
-        });
-
-        for (const wallets of Object.values(buyAllObj)) {
-          if (wallets.length > 0) {
-            await func(wallets);
-            await sleep(0.5);
-          }
-        }
-        return true;
-      } else {
-        return func(wallets);
-      }
+      return func(wallets);
     } else {
       throw new Error("batchBuyToken: param error");
     }

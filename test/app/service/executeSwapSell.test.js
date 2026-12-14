@@ -7,6 +7,7 @@ process.env.JITO_RPC = process.env.JITO_RPC || "http://127.0.0.1:8899";
 const bs58 = require("bs58");
 const { Keypair } = require("@solana/web3.js");
 const ExecuteSwap = require("../../../app/service/executeSwap");
+const ExecuteSwapController = require("../../../app/controller/executeSwap");
 
 describe("executeSwap single-wallet sell", () => {
   it("dispatches a single-wallet sell using positional settings and only the target key", async () => {
@@ -23,7 +24,7 @@ describe("executeSwap single-wallet sell", () => {
         firstWallet: { address: Keypair.generate().publicKey.toBase58() },
         walletConfig: [
           { price: 10, isJup: false },
-          { price: 20, slippage: 0.05, firstBuy: { isJup: true } },
+          { price: 20, slippage: 0.05, buyStages: [{ stage: 10, amount: 0.01, isJup: true }] },
         ],
       },
       [
@@ -45,8 +46,9 @@ describe("executeSwap single-wallet sell", () => {
     assert.deepEqual(markedAddresses, [[address]]);
     assert.deepEqual(keyLookups, [address]);
     assert.equal(calls.length, 1);
-    const [mint, wallets, , percent] = calls[0];
+    const [mint, wallets, type, percent] = calls[0];
     assert.equal(mint, "token-mint");
+    assert.equal(type, "all");
     assert.equal(wallets.length, 1);
     const [wallet] = wallets;
     assert.equal(wallet.address, address);
@@ -133,9 +135,9 @@ describe("executeSwap single-wallet sell", () => {
     assert.deepEqual(keyLookups, []);
   });
 
-  it("sells the selected Pump.fun wallet at the requested percentage", async () => {
+  it("sells only the selected Pump.fun wallet at 100% through the controller without a buy stage or type", async () => {
     const walletAddress = Keypair.generate().publicKey.toBase58();
-    const wallet = { address: walletAddress, sellRatio: 0.25 };
+    const wallet = { address: walletAddress, sellRatio: 1 };
     const calls = [];
     const markedAddresses = [];
     const service = Object.create(ExecuteSwap.prototype);
@@ -155,21 +157,26 @@ describe("executeSwap single-wallet sell", () => {
     service.getWalletWithSellConfig = async (line, address, sellRatio) => {
       assert.equal(line, 1);
       assert.equal(address, walletAddress);
-      assert.equal(sellRatio, 0.25);
+      assert.equal(sellRatio, 1);
       return wallet;
     };
     service.getWalletsWithSellConfig = async () => {
       throw new Error("single-wallet sell must not load every wallet");
     };
 
-    const result = await service.sellTokenByWallet("tid", walletAddress, 25);
+    const controller = Object.create(ExecuteSwapController.prototype);
+    controller.ctx = {
+      request: { body: { tid: "tid", walletAddress } },
+      service: { executeSwap: service },
+    };
+    await controller.sellToken();
 
-    assert.equal(result, true);
+    assert.deepEqual(controller.ctx.body, { code: 0, data: true });
     assert.equal(calls.length, 1);
     assert.equal(calls[0][0], "token-mint");
     assert.deepEqual(calls[0][1], [wallet]);
-    assert.equal(calls[0][2], "");
-    assert.equal(calls[0][3], 25);
+    assert.equal(calls[0][2], "all");
+    assert.equal(calls[0][3], 100);
     assert.deepEqual(markedAddresses, [[walletAddress]]);
   });
 
@@ -185,10 +192,12 @@ describe("executeSwap single-wallet sell", () => {
       },
     };
 
-    await assert.rejects(
-      () => service.sellTokenByWallet("tid", "wallet", 101),
-      /sell percent must be greater than 0 and less than or equal to 100/,
-    );
+    for (const percent of [25, 101]) {
+      await assert.rejects(() => service.sellTokenByWallet("tid", "wallet", percent), {
+        status: 400,
+        message: /only supports 100 percent/,
+      });
+    }
   });
 });
 
