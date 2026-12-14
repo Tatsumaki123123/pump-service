@@ -23,6 +23,7 @@ const {
 } = require("../constants");
 const { getRaydiumLaunchSwapInstructions } = require("../utils/raydium");
 const { getSPLBalanceAmount, sendV0Transaction } = require("../utils/solana");
+const { appendBuyOrderMemo } = require("../libs/txInstructions");
 const { createTroProxyInstruction } = require("../libs/trogan");
 const OKXSwapSDK = require("../libs/okxRouterV2");
 const JupSDK = require("../libs/jup");
@@ -55,6 +56,7 @@ class RaydiumLaunch extends Service {
         String(sendOptions.batchPlatform || "").toLowerCase() === "nozomi";
       const { blockhash } = await connection.getLatestBlockhash();
       const buyTxns = [];
+      const hasStagedOrders = wallets.some((wallet) => Boolean(wallet.buyOrderId));
       let existJitoIx = false;
       let jipAcc = ctx.service.jito.getTipAcc(sendOptions);
       const tipAmount = ctx.service.jito.getTipAmount(sendOptions);
@@ -157,6 +159,7 @@ class RaydiumLaunch extends Service {
             volumeIxs.push(troganTipIx);
           }
         }
+        volumeIxs = appendBuyOrderMemo(volumeIxs, wallet.buyOrderId);
         if (wallets.length === 1 && !isNozomi) {
           await sendV0Transaction(keypair, volumeIxs, lookupTableAccounts);
           // await sendAstralaneTransaction(keypair, volumeIxs, blockhash);
@@ -196,6 +199,7 @@ class RaydiumLaunch extends Service {
           // );
           buyTxns.push(tx);
         } catch (error) {
+          if (hasStagedOrders) throw error;
           console.error("messageV0", error.message);
           break;
         }

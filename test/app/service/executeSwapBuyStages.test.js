@@ -1,0 +1,261 @@
+"use strict";
+
+const { strict: assert } = require("node:assert");
+const bs58 = require("bs58");
+const { Keypair, SystemProgram, TransactionMessage, VersionedTransaction } = require("@solana/web3.js");
+
+process.env.RPC_URL ||= "http://127.0.0.1:8899";
+process.env.WSS_RPC_URL ||= "ws://127.0.0.1:8900";
+process.env.JITO_RPC ||= "http://127.0.0.1:8899";
+
+const { connection } = require("../../../app/constants");
+const { TOKEN_PROGRAM_ID } = require("@solana/spl-token");
+const { appendBuyOrderMemo } = require("../../../app/libs/txInstructions");
+const Jupiter = require("../../../app/libs/jup");
+const PumpAMM = require("../../../app/service/pumpAMM");
+const PumpFun = require("../../../app/service/pumpfun");
+const RaydiumCpmm = require("../../../app/service/raydiumCpmm");
+const RaydiumLaunch = require("../../../app/service/raydiumLaunch");
+const ExecuteSwap = require("../../../app/service/executeSwap");
+const Controller = require("../../../app/controller/executeSwap");
+
+function fixture(walletConfig, extra = {}) {
+  const wallets = walletConfig.map(() => {
+    const keypair = Keypair.generate();
+    return { keypair, publicKey: keypair.publicKey, address: keypair.publicKey.toBase58() };
+  });
+  const lineData = { walletConfig, batchPlatform: "jito", ...extra };
+  const token = { tid: "tid", token: "test-mint", line: 1, amm: "pumpfunamm", status: "pending" };
+  const sent = [], status = [], marked = [];
+  const service = Object.create(ExecuteSwap.prototype);
+  service.getWallets = async () => wallets;
+  service.ctx = {
+    model: {
+      ExecuteLine: { findOne: () => ({ ...lineData, select() { return this; }, lean: async () => lineData }) },
+      ExecuteToken: { findOne: async () => token, updateOne: async (...args) => status.push(args) },
+    },
+    service: { pumpAMM: { batchBuyToken: async (...args) => sent.push(args) } },
+  };
+  service.markWalletsAsTransacted = async (addresses) => marked.push(addresses);
+  return { service, wallets, lineData, token, sent, status, marked };
+}
+
+function firstWallet(fields = {}) {
+  const keypair = Keypair.generate();
+  return { address: keypair.publicKey.toBase58(), privateKey: bs58.encode(keypair.secretKey), buyAmount: 0.03, ...fields };
+}
+
+describe("executeSwap numbered buy stages", () => {
+  it("validates stage range, required amounts, repetition, and format exclusivity", () => {
+    const { service } = fixture([]);
+    const validStage = { stage: 10, buyAmount: [0.01, 0.02], buyTimes: 2 };
+    service.validateWalletBuyStages([{ buyStages: [validStage, { stage: 1, buyAmount: 0.01 }] }, { buyStages: [] }, { firstBuy: true }]);
+    const invalid = [
+      [{ buyStages: null }, /must be an array/],
+      [{ buyStages: [null] }, /must be an object/],
+      [{ buyStages: [validStage, validStage] }, /duplicates stage 10/],
+      [{ buyStages: [{ ...validStage, stage: 11 }] }, /integer from 1 to 10/],
+      [{ buyStages: [{ ...validStage, stage: "1" }] }, /integer from 1 to 10/],
+      [{ buyStages: [{ ...validStage, enable: true }] }, /enable is not supported/],
+      [{ buyAmount: 0.5, buyStages: [{ stage: 10 }] }, /buyAmount is required/],
+      [{ buyStages: [{ ...validStage, buyAmount: [] }] }, /buyAmount is required/],
+      [{ buyStages: [{ ...validStage, buyAmount: [0.01, 0] }] }, /buyAmount is required/],
+      [{ buyStages: [{ ...validStage, buyAmount: "0.01" }] }, /buyAmount is required/],
+      [{ buyStages: [{ ...validStage, buyTimes: 1.5 }] }, /integer from 1 to 100/],
+      [{ buyStages: [{ ...validStage, buyTimes: 101 }] }, /integer from 1 to 100/],
+      [{ buyStages: [validStage], firstBuy: false }, /cannot be combined/],
+    ];
+    for (const [config, error] of invalid) {
+      assert.throws(() => service.validateWalletBuyStages([config]), error);
+    }
+  });
+
+  it("selects stage10 for only the requested wallet and builds distinct transactions for equal buys", async () => {
+    const { service, wallets, sent, marked } = fixture([
+      { buyAmount: 1, isPardre: true, buyStages: [
+        { stage: 1, buyAmount: 0.02 },
+        { stage: 10, buyAmount: 0.01, buyTimes: 2, isAxiom: true, isPadre: false, slippage: 0.01, address: "not-the-wallet" },
+      ] },
+      { buyStages: [{ stage: 10, buyAmount: 5 }] },
+    ], { slippage: 0.07 });
+    assert.equal(await service.buyTokenByWallet("tid", wallets[0].address, "stage10"), true);
+    assert.equal(sent.length, 1);
+    const [, orders, type, options] = sent[0];
+    assert.equal(type, "stage10");
+    assert.equal(options.batchPlatform, "jito");
+    assert.equal(orders.length, 2);
+    for (const order of orders) {
+      assert.equal(order.address, wallets[0].address);
+      assert.equal(order.keypair, wallets[0].keypair);
+      assert.equal(order.buyAmount, 0.01);
+      assert.equal(order.isAxiom, true);
+      assert.equal(order.isPadre || order.isPardre, false);
+      assert.equal(order.slippage, 0.07);
+    }
+    const swap = [SystemProgram.transfer({ fromPubkey: wallets[0].publicKey, toPubkey: wallets[1].publicKey, lamports: 1 })];
+    const recentBlockhash = Keypair.generate().publicKey.toBase58();
+    const signatures = orders.map((order) => {
+      const message = new TransactionMessage({ payerKey: order.publicKey, recentBlockhash,
+        instructions: appendBuyOrderMemo(swap, order.buyOrderId) }).compileToV0Message();
+      const tx = new VersionedTransaction(message);
+      tx.sign([order.keypair]);
+      return bs58.encode(tx.signatures[0]);
+    });
+    assert.equal(swap.length, 1);
+    assert.notEqual(...signatures);
+    assert.deepEqual(marked, [[wallets[0].address]]);
+  });
+
+  it("splits a repeat count larger than the bundle limit without dropping orders", async () => {
+    const { service, sent } = fixture([{ buyStages: [{ stage: 10, buyAmount: 0.01, buyTimes: 7 }] }]);
+    await service.buyToken("tid", "stage10");
+    assert.deepEqual(sent.map(([, orders]) => orders.length), [5, 2]);
+    assert.equal(new Set(sent.flatMap(([, orders]) => orders.map((order) => order.buyOrderId))).size, 7);
+  });
+
+  it("keeps repeat signatures distinct in all four adapters with fully mocked RPC and quotes", async () => {
+    const { service, wallets } = fixture([{ buyStages: [{ stage: 10, buyAmount: 0.01, buyTimes: 2, isJup: true }] }]);
+    const tokenMint = Keypair.generate().publicKey;
+    const tip = Keypair.generate().publicKey;
+    const recipient = Keypair.generate().publicKey;
+    const blockhash = Keypair.generate().publicKey.toBase58();
+    const ix = SystemProgram.transfer({ fromPubkey: wallets[0].publicKey, toPubkey: recipient, lamports: 1 });
+    const original = {
+      getLatestBlockhash: connection.getLatestBlockhash,
+      getParsedAccountInfo: connection.getParsedAccountInfo,
+      simulateTransaction: connection.simulateTransaction,
+      getBuyInstructions: Jupiter.prototype.getBuyInstructions,
+    };
+    connection.getLatestBlockhash = async () => ({ blockhash, lastValidBlockHeight: 100 });
+    connection.getParsedAccountInfo = async () => ({ value: { owner: TOKEN_PROGRAM_ID } });
+    connection.simulateTransaction = async () => ({ value: { err: null, logs: [] } });
+    Jupiter.prototype.getBuyInstructions = async () => ({ instructions: [ix], lookupTableAccounts: [] });
+    const ctx = {
+      app: { config: { env: "unittest" } },
+      logger: { info() {} },
+      service: { jito: { getTipAcc: () => tip, getTipAmount: () => 1000 } },
+    };
+    try {
+      for (const [Adapter, amm] of [[PumpAMM, "pumpfunamm"], [PumpFun, "pump"], [RaydiumCpmm, "raydiumcpmm"], [RaydiumLaunch, "raydiumlaunchlab"]]) {
+        const instance = Object.create(Adapter.prototype);
+        instance.ctx = ctx;
+        instance.getProxyPumpSwapLookupTables = async () => [];
+        instance.getJupRouteInfo = async () => ({ useJup: true });
+        instance.prepareJupInstructions = async (_ctx, { wallets, buildOne }) => Promise.all(wallets.map((wallet) => buildOne(wallet)));
+        const sent = [];
+        ctx.service.jito.sendBundle = async (transactions) => sent.push(...transactions);
+        const orders = service.expandBuyTimes(await service.getWalletsWithConfig(1, "stage10"));
+        await instance.batchBuyToken(tokenMint.toBase58(), orders, "stage10", { batchPlatform: "nozomi" });
+        assert.equal(sent.length, 2, amm);
+        assert.notDeepEqual(sent[0].signatures[0], sent[1].signatures[0], amm);
+        for (const [index, tx] of sent.entries()) {
+          const memo = TransactionMessage.decompile(tx.message).instructions.find((ix) =>
+            ix.programId.toBase58() === "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+          );
+          assert.equal(memo?.data.toString(), orders[index].buyOrderId, amm);
+        }
+      }
+    } finally {
+      connection.getLatestBlockhash = original.getLatestBlockhash;
+      connection.getParsedAccountInfo = original.getParsedAccountInfo;
+      connection.simulateTransaction = original.simulateTransaction;
+      Jupiter.prototype.getBuyInstructions = original.getBuyInstructions;
+    }
+  });
+
+  it("dispatches mixed all in numeric order, including a bundled first wallet in its own stage", async () => {
+    const extra = firstWallet({ type: "stage10", position: "after" });
+    const { service, wallets, sent, status } = fixture([
+      { buyStages: [{ stage: 10, buyAmount: 0.03 }, { stage: 1, buyAmount: 0.01 }] },
+      { buyAmount: 0.02, multiBuy: true },
+      { buyStages: [] },
+    ], { needFirstWallet: true, firstWallet: extra });
+    assert.equal(await service.buyToken("tid", "all"), true);
+    assert.deepEqual(sent.map(([, orders, type]) => [type, orders.map((wallet) => wallet.address)]), [
+      ["stage1", [wallets[0].address]],
+      ["stage2", [wallets[1].address]],
+      ["stage10", [wallets[0].address, extra.address]],
+    ]);
+    assert.equal(status[0][1].buyStatus, "all");
+  });
+
+  it("matches legacy firstWallet aliases and keeps independent before/after dispatch", async () => {
+    const extra = firstWallet({ type: "first", isBundle: false });
+    const { service, wallets, lineData, sent } = fixture([{ buyStages: [{ stage: 1, buyAmount: 0.01 }] }], {
+      needFirstWallet: true, firstWallet: extra,
+    });
+    // Suppress the existing standalone pacing delay; all dispatches remain mocked.
+    const dispatch = service.dispatchStandaloneWallets.bind(service);
+    service.dispatchStandaloneWallets = (amm, mint, orders, type, options) =>
+      dispatch(amm, mint, orders, type, { ...options, sleepAfter: false });
+    await service.buyToken("tid", "stage1");
+    assert.deepEqual(sent.map(([, orders]) => orders[0].address), [extra.address, wallets[0].address]);
+    sent.length = 0;
+    lineData.firstWallet.position = "after";
+    await service.buyToken("tid", "all");
+    assert.deepEqual(sent.map(([, orders]) => orders[0].address), [wallets[0].address, extra.address]);
+    assert.equal(sent[0][3].waitForAnyLanding, true);
+    assert.equal(sent[1][3].waitForLanding, false);
+  });
+
+  it("preserves plain legacy all and matches numeric aliases on legacy wallets", async () => {
+    const { service, wallets, sent } = fixture([{ buyAmount: 0.01, firstBuy: true, thirdBuy: true }]);
+    await service.buyToken("tid", "all");
+    assert.equal(sent[0][2], "all");
+    assert.deepEqual(sent[0][1].map((wallet) => service.getWalletBuyType(wallet)), ["first", "third"]);
+    await service.buyTokenByWallet("tid", wallets[0].address, "all");
+    assert.equal(sent[1][1].length, 1);
+    assert.equal(sent[1][2], "");
+    await service.buyToken("tid", "stage4");
+    assert.equal(sent[2][2], "stage4");
+    assert.equal(sent[2][1][0].thirdBuy, true);
+  });
+
+  it("prevalidates arrays and sends single-wallet stages in request order through the controller", async () => {
+    const { service, wallets, sent } = fixture([{ buyStages: [
+      { stage: 1, buyAmount: 0.01 }, { stage: 10, buyAmount: 0.02 },
+    ] }]);
+    const controller = Object.create(Controller.prototype);
+    controller.ctx = { request: { body: { tid: "tid", type: ["stage10", "stage1"], walletAddress: wallets[0].address } },
+      service: { executeSwap: service } };
+    await controller.buyToken();
+    assert.deepEqual(controller.ctx.body, { code: 0, data: true });
+    assert.deepEqual(sent.map(([, , type]) => type), ["stage10", "stage1"]);
+    controller.ctx.request.body.type = "stage10";
+    await controller.buyToken();
+    assert.equal(sent[2][2], "stage10");
+    for (const types of [["stage10", "stage11"], ["first", "stage1"], ["all", "stage10"], ["stage10", ["stage1"]], []]) {
+      await assert.rejects(() => service.buyTokenArr("tid", types), { status: 400 });
+    }
+    assert.equal(sent.length, 3);
+  });
+
+  it("stops when a stage dispatch fails and does not record an all-success status", async () => {
+    const { service, sent, status } = fixture([{ buyStages: [{ stage: 1, buyAmount: 0.01 }, { stage: 10, buyAmount: 0.01 }] }]);
+    service.ctx.service.pumpAMM.batchBuyToken = async (...args) => {
+      sent.push(args[2]);
+      throw new Error("mock send failed");
+    };
+    await assert.rejects(() => service.buyToken("tid", "all"), /mock send failed/);
+    assert.deepEqual(sent, ["stage1"]);
+    assert.deepEqual(status, []);
+  });
+
+  it("shows new amounts without falling back to a wallet-level amount", async () => {
+    const { service } = fixture([
+      { buyAmount: 2, buyStages: [{ stage: 10, buyAmount: [0.02, 0.03] }, { stage: 1, buyAmount: 0.01 }] },
+      { buyAmount: 1, buyStages: [] },
+      { buyAmount: 0.01, secondBuy: { enable: true, buyAmount: 0.04 } },
+    ]);
+    const original = connection.getBalance;
+    connection.getBalance = async () => 100_000_000;
+    try {
+      const rows = await service.getWalletsWithBalance(1);
+      assert.deepEqual(rows.map(({ buyAmount, buyAmountArr, balance }) => [buyAmount, buyAmountArr, balance]), [
+        [0.03, [0.01, 0.02, 0.03], 0.1], [0, [], 0.1], [0.04, [0.01], 0.1],
+      ]);
+    } finally {
+      connection.getBalance = original;
+    }
+  });
+});

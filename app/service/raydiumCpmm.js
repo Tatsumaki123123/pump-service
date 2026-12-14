@@ -22,6 +22,7 @@ const {
 } = require("../constants/");
 const { getSwapInstructions, getPoolDetail } = require("../utils/raydium");
 const { getSPLBalanceAmount, sendV0Transaction } = require("../utils/solana");
+const { appendBuyOrderMemo } = require("../libs/txInstructions");
 const { createTroProxyInstruction } = require("../libs/trogan");
 const OKXSwapSDK = require("../libs/okxRouterV2");
 const JupSDK = require("../libs/jup");
@@ -54,6 +55,7 @@ class RaydiumCpmm extends Service {
         String(sendOptions.batchPlatform || "").toLowerCase() === "nozomi";
 
       const func = async (wallets) => {
+        const hasStagedOrders = wallets.some((wallet) => Boolean(wallet.buyOrderId));
         const { blockhash } = await connection.getLatestBlockhash();
         const buyTxns = [];
         let jipAcc = ctx.service.jito.getTipAcc(sendOptions);
@@ -185,8 +187,10 @@ class RaydiumCpmm extends Service {
               lamports: isNozomi ? tipAmount : fee * LAMPORTS_PER_SOL,
             });
             volumeIxs.push(jitoTipIx);
-          } else if (!isNozomi) {
-            await sendV0Transaction(keypair, volumeIxs, lookupTableAccounts);
+          }
+          const orderIxs = appendBuyOrderMemo(volumeIxs, wallet.buyOrderId);
+          if (wallets.length === 1 && !isNozomi) {
+            await sendV0Transaction(keypair, orderIxs, lookupTableAccounts);
             return true;
           }
 
@@ -194,7 +198,7 @@ class RaydiumCpmm extends Service {
             const messageV0 = new TransactionMessage({
               payerKey: user,
               recentBlockhash: blockhash,
-              instructions: volumeIxs,
+              instructions: orderIxs,
             }).compileToV0Message(lookupTableAccounts);
 
             const tx = new VersionedTransaction(messageV0);
@@ -214,6 +218,7 @@ class RaydiumCpmm extends Service {
             // );
             buyTxns.push(tx);
           } catch (error) {
+            if (hasStagedOrders) throw error;
             console.error("messageV0", error.message);
             break;
           }

@@ -62,7 +62,7 @@ ExecuteWallet          ExecuteToken
 
 线路数据保存在 `ExecuteLine`。其中最重要的是：
 
-- `walletConfig`：数组下标与执行钱包下标对应。每个元素至少包含 `transferAmount`，并可包含 `firstBuy`、`secondBuy`、`thirdBuy`、`multiBuy` 等阶段配置。
+- `walletConfig`：与按 `wid`、`_id` 排序的活动执行钱包按下标对应。`transferAmount` 用于补款；买入推荐使用 `buyStages`，旧阶段字段仍兼容。
 - `slippage`：可选的线路级滑点，小数比例（例如 `0.2` 表示 20%），配置后覆盖钱包、阶段和 `firstWallet` 的滑点；未配置时使用各交易服务默认值。
 - `firstWallet` / `needFirstWallet`：可选的额外首个钱包。`position` 决定放在主钱包之前还是之后，`type` 决定它参与哪个买入阶段。
 - `sourceWeb` 和 `groupSort`：决定代币列表从 Debot 还是 Ave 获取，以及筛选条件。
@@ -266,32 +266,34 @@ pending --买入成功--> buy --全部卖出--> sell
 
 ### 3.6 买入：从 `ExecuteToken` 选择钱包并路由到 AMM
 
-入口：`POST /v1/execute/buyToken`，参数包括 `tid`、`type`，也可以附带 `walletAddress`。
+入口：`POST /v1/execute/buyToken`，必传 `tid`、`type`，可选 `walletAddress`。
 
-控制器按请求形态分流：
+新版 `walletConfig` 中单个钱包的示例：
 
-- 带 `walletAddress`：只买指定钱包；
-- `type` 是数组：依次执行多个阶段；
-- 其他情况：执行一个阶段。
+```json
+{
+  "transferAmount": 0.1,
+  "buyStages": [
+    { "stage": 1, "isAxiom": true, "buyAmount": 0.01 },
+    { "stage": 10, "buyTimes": 2, "buyAmount": 0.01 }
+  ]
+}
+```
 
-批量买入 `buyToken(tid, type)`：
+- `stage` 是 `1–10` 的整数，允许跳号，在同一钱包内不能重复。存在即启用，不支持 `enable`；删除该条目即可停用，`[]` 表示该钱包不参与买入。
+- 每个阶段必须显式配置 `buyAmount`（SOL），不继承钱包级金额。接受正数或非空正数数组；数组表示随机选一个候选金额，不是多个阶段。`buyTimes` 默认 `1`，允许 `1–100` 的整数，同一阶段按选定金额生成相应笔数。`isAxiom` 等仍是阶段选项，线路滑点仍优先。
+- 旧配置不必迁移；旧名 `first`、`multi`、`second`、`third` 分别与 `stage1`、`stage2`、`stage3`、`stage4` 指向同一编号。不同钱包可分别使用新旧格式，同一个钱包不可同时填写 `buyStages` 和旧的 `*Buy` 字段。
+- 钱包余额接口对新版返回阶段金额候选 `buyAmountArr`，`buyAmount` 为最大单笔候选金额（空阶段为 `0`），不是整轮预算或手续费估算。
 
-1. 读取 `ExecuteToken`，要求记录存在且未处于 `end`。
-2. 根据 `tokenInfo.line` 读取当前线路的钱包。
-3. `getWalletsWithLineFirstWallet` 把三部分合并成交易钱包列表：
-   - 当前 `eid` 的 `ExecuteWallet`；
-   - 按数组下标合并的 `walletConfig[index]`；
-   - 当 `needFirstWallet=true` 时插入 `firstWallet`。
-4. `type` 可以是 `first`、`second`、`third`、`multi` 或 `all`：
-   - 单阶段只选择该阶段 `enable=true` 的钱包；
-   - `all` 按 `first -> multi -> second -> third` 的顺序逐阶段执行。
-5. 根据 `ExecuteToken.amm` 路由到对应服务：
-   - `raydiumcpmm` -> `raydiumCpmm.batchBuyToken`；
-   - `raydiumlaunchlab` -> `raydiumLaunch.batchBuyToken`；
-   - `pumpfunamm` -> `pumpAMM.batchBuyToken`；
-   - `pump` -> `pumpfun.batchBuyToken`。
-6. 包含 `firstWallet` 且 `isBundle=false` 时，会拆成独立钱包交易，并按 slot/延迟安排在主 bundle 前后执行。
-7. 调用成功后更新：`status=buy`、`buyStatus=当前阶段`、`buyStartTime=当前时间`。
+请求方式：
+
+- `{ "tid": "任务编号", "type": "stage10" }`：仅执行第 10 阶段；附带 `walletAddress` 时仅执行该活动钱包的指定阶段。
+- `{ "tid": "任务编号", "type": ["stage10", "stage1"] }`：按请求顺序执行，可附带 `walletAddress`。不允许重复阶段（包括新旧别名指向同一编号）或把 `all` 与其他阶段混用。
+- `{ "tid": "任务编号", "type": "all" }`：有新版阶段参与时按编号升序执行，跳过未配置的阶段；纯旧线路保持原 AMM 路径。指定钱包且使用旧配置时，`all` 保留原有的首个命中阶段单笔行为。
+
+额外的 `firstWallet` 可用 `type: "stage10"` 或旧阶段名，不属于 `walletAddress` 指定的普通活动钱包。批量买入时按匹配阶段和 `position` 插入；`isBundle=false` 时使用现有独立发送流程。各阶段仍使用原 AMM（Raydium CPMM、Raydium LaunchLab、Pump AMM 或 Pump.fun）。`autoSwap` 仍只请求 `first`（第 1 阶段），卖出格式不变。
+
+批量请求成功后更新 `status=buy`、`buyStatus` 和 `buyStartTime`。阶段之间不保证原子性；后续阶段失败不会回滚前面已提交的交易。发送结果未知时先核对原交易，不要直接重发整组。
 
 ### 3.7 卖出：分阶段卖出或全部卖出
 
@@ -392,7 +394,7 @@ pending --买入成功--> buy --全部卖出--> sell
 
 1. **自动交易开关不会真正启动服务。** `POST /v1/execute/autoSwap` 只更新 `ExecuteLine.autoSwap`；启用分支中的 `ctx.service.autoSwap.start(line)` 当前被注释掉了。
 2. **`autoSwap.start` 先初始化批次。** 启动时先获取当前 `ExecuteData`，恢复 pending boss，并在新活动批次尚无钱包时生成钱包，然后执行余额检查。首次 boss 未充值时会返回待充值提示。
-3. **钱包和配置依赖数组下标匹配。** `walletConfig[index]` 与数据库查询结果的 `ExecuteWallet[index]` 被直接配对，但查询没有显式排序。钱包数量变化或替换后，建议增加稳定排序/序号字段，否则可能把错误的交易配置配给钱包。
+3. **钱包和配置依赖数组下标匹配。** 活动钱包按 `wid`、`_id` 排序后与 `walletConfig[index]` 配对。调整配置顺序或钱包数量时，应确认每项仍对应预期地址。
 4. **`nextWallet` 创建时使用了 `active:false`，模型字段实际叫 `isActive`。** 后续代码会再把新地址更新成 `isActive=true`，但字段命名不一致，且新记录没有补充 `createTime` 等批次元数据。
 5. **私钥以明文 Base58 保存。** `ExecuteData`、`ExecuteWallet`、根目录 `keypair.json` 都直接保存私钥；生产环境至少应限制数据库和文件权限，并考虑加密存储和密钥轮换。
 6. **`initTokenList` 目前是空实现。** 调用初始化接口不会生成或同步 `ExecuteToken`。

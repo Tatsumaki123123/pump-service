@@ -12,6 +12,7 @@
 
 const {
   ComputeBudgetProgram,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
   PublicKey,
@@ -19,6 +20,16 @@ const {
 
 const ATA_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const VOTE_PROGRAM_ID = "Vote111111111111111111111111111111111111111";
+const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+function appendBuyOrderMemo(instructions, buyOrderId) {
+  if (!buyOrderId) return instructions;
+  return [...instructions, new TransactionInstruction({
+    programId: MEMO_PROGRAM_ID,
+    keys: [],
+    data: Buffer.from(buyOrderId, "ascii"),
+  })];
+}
 
 // 只对「重复执行没有副作用」的程序去重。
 // compute budget 是覆盖式的，ATA createIdempotent 本身幂等，删重复不会改语义。
@@ -262,4 +273,5 @@ module.exports = {
   dedupeIdempotentInstructions,
   compileWithSizeFallback,
   findVoteAccounts,
+  appendBuyOrderMemo,
 };

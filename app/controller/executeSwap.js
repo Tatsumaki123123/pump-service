@@ -111,13 +111,10 @@ class ExecuteSwap extends BaseController {
     const { tid, type, walletAddress } = ctx.request.body;
     if (tid && type) {
       let res;
-      if (walletAddress) {
-        res = await ctx.service.executeSwap.buyTokenByWallet(
-          tid,
-          walletAddress,
-        );
-      } else if (Array.isArray(type)) {
-        res = await ctx.service.executeSwap.buyTokenArr(tid, type);
+      if (Array.isArray(type)) {
+        res = await ctx.service.executeSwap.buyTokenArr(tid, type, walletAddress);
+      } else if (walletAddress) {
+        res = await ctx.service.executeSwap.buyTokenByWallet(tid, walletAddress, type);
       } else {
         res = await ctx.service.executeSwap.buyToken(tid, type);
       }
@@ -148,6 +145,13 @@ class ExecuteSwap extends BaseController {
       this.fail("params error");
     }
   }
+  async sweepToken() {
+    const { ctx } = this;
+    const { line, token } = ctx.request.body ?? {};
+    ctx.set("Cache-Control", "no-store");
+    this.success(await ctx.service.walletAdmin.sweepToken(line, token));
+  }
+
   async getWallets() {
     const { ctx } = this;
     const { line } = ctx.request.body;
@@ -449,35 +453,53 @@ class ExecuteSwap extends BaseController {
       throw new Error("Params error");
     }
     if (data) {
+      let parseData;
       try {
-        const parseData = JSON.parse(data);
-        const res = await ctx.model.ExecuteLine.findOne({
-          lineId: line,
-        }).lean();
-        const hasFirstWallet = Object.prototype.hasOwnProperty.call(
-          parseData,
-          "firstWallet",
-        );
-        const newData = {
-          ...res,
-          ...parseData,
-        };
-        if (hasFirstWallet) {
-          const nextFirstWallet = { ...(parseData.firstWallet || {}) };
-          if (res.firstWallet?.privateKey && !nextFirstWallet.privateKey) {
-            nextFirstWallet.privateKey = res.firstWallet.privateKey;
-          }
-          newData.firstWallet = nextFirstWallet;
-        }
-        const { _id, __v, ...updateData } = newData;
-        await ctx.model.ExecuteLine.updateOne({ lineId: line }, updateData);
-        this.success(true);
-      } catch (error) {
-        throw new Error("Date format error");
+        parseData = JSON.parse(data);
+      } catch {
+        ctx.throw(400, "Invalid line configuration JSON");
       }
+      if (!parseData || Array.isArray(parseData) || typeof parseData !== "object" ||
+          Object.keys(parseData).some((key) => key.startsWith("$") || key.includes("."))) {
+        ctx.throw(400, "Invalid line configuration fields");
+      }
+      const { _id, __v, lineId, ...updateData } = parseData;
+      const { walletAdmin, executeSwap } = ctx.service;
+      const updatesWalletConfig = Object.hasOwn(updateData, "walletConfig");
+      if (updatesWalletConfig) {
+        walletAdmin.getMainWalletIndex(updateData.walletConfig, 400);
+        try {
+          executeSwap.validateWalletBuyStages(updateData.walletConfig);
+        } catch (error) {
+          ctx.throw(400, error.message);
+        }
+      }
+      const update = async (assertLock) => {
+        const res = await ctx.model.ExecuteLine.findOne({ lineId: line }).read("primary").lean();
+        if (!res) ctx.throw(404, "Line not found");
+        if (Object.hasOwn(updateData, "firstWallet")) {
+          const firstWallet = { ...(updateData.firstWallet || {}) };
+          if (res.firstWallet?.privateKey && !firstWallet.privateKey) firstWallet.privateKey = res.firstWallet.privateKey;
+          updateData.firstWallet = firstWallet;
+        }
+        if (assertLock) await assertLock();
+        await ctx.model.ExecuteLine.updateOne({ lineId: line }, { $set: updateData });
+      };
+      if (updatesWalletConfig) {
+        try {
+          await executeSwap.withBossGenerationLock(line, update, { waitMs: 0 });
+        } catch (error) {
+          if (error.code === "LINE_OPERATION_LOCKED") ctx.throw(409, "A wallet operation is already running for this line");
+          throw error;
+        }
+      } else {
+        await update();
+      }
+      this.success(true);
     } else {
       const res = await ctx.model.ExecuteLine.findOne({ lineId: line }).lean();
-      const { privateKey, ...firstWallet } = res.firstWallet;
+      if (!res) ctx.throw(404, "Line not found");
+      const { privateKey, ...firstWallet } = res.firstWallet || {};
       const data = {
         lineName: res.lineName,
         walletConfig: res.walletConfig,

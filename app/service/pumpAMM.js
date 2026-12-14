@@ -49,6 +49,7 @@ const OKXSwapSDK = require("../libs/okxRouterV2");
 const { setLocalOkxAmmExpectedAmountOut } = require("../libs/okxLocalRouter");
 const JupSDK = require("../libs/jup");
 const { getJupiterSellInstructions } = require("../libs/jupiterSellFallback");
+const { appendBuyOrderMemo } = require("../libs/txInstructions");
 const DFlowSDK = require("../libs/dflow");
 const { createAxiomBuyInstructions } = require("../libs/axiom");
 const {
@@ -140,7 +141,7 @@ function usesDedicatedPumpRoute(wallet) {
   return wallet.isAxiom || wallet.isPadre || wallet.isAve ||
     wallet.isProxy || wallet.isOkx || wallet.isDflow ||
     wallet.isGmgn || wallet.isFomo || wallet.isTrogan ||
-    wallet.isTragon;
+    wallet.isPumpApp || wallet.isTragon;
 }
 
 function requiresPumpPool(wallet) {
@@ -319,7 +320,15 @@ class PumpAMM extends Service {
           `No WSOL Pump AMM pool for ${tokenMint.toBase58()}; configured dedicated-route wallets require their Pump route`,
         );
       }
+      if (wallets.some((wallet) => wallet.isPumpApp)) {
+        // Pump App（pump-stables-router）目前只接了内盘曲线那条 `bonding_curve_jupiter`；
+        // 迁移到 Pump AMM 的币会把指令和账户表整段换掉，还没验证，先明确拒绝而不是偷偷换路由。
+        throw new Error(
+          `Pump App buy for Pump AMM pool ${tokenMint.toBase58()} is not implemented; remove isPumpApp for wallets buying graduated tokens`,
+        );
+      }
       const func = async (wallets) => {
+        const hasStagedOrders = wallets.some((wallet) => Boolean(wallet.buyOrderId));
         const isNozomi =
           String(sendOptions.batchPlatform || "").toLowerCase() === "nozomi";
         const limitedBundleProvider =
@@ -659,6 +668,7 @@ class PumpAMM extends Service {
               volumeIxs.push(troganTipIx);
             }
           }
+          volumeIxs = appendBuyOrderMemo(volumeIxs, wallet.buyOrderId);
           try {
             let tx;
             let splitTipTx = null;
@@ -825,7 +835,7 @@ class PumpAMM extends Service {
               const tipMessageV0 = new TransactionMessage({
                 payerKey: user,
                 recentBlockhash: blockhash,
-                instructions: [jitoTipIx],
+                instructions: appendBuyOrderMemo([jitoTipIx], wallet.buyOrderId),
               }).compileToV0Message();
               splitTipTx = new VersionedTransaction(tipMessageV0);
               splitTipTx.sign([keypair]);
@@ -988,7 +998,7 @@ class PumpAMM extends Service {
             }
           } catch (error) {
             console.error(error);
-            if (buyTxns.length === 0 || isPadreBundle || hasJupiterWallet) {
+            if (hasStagedOrders || buyTxns.length === 0 || isPadreBundle || hasJupiterWallet) {
               throw error;
             }
             break;

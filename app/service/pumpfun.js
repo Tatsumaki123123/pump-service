@@ -27,11 +27,15 @@ const {
   dedupeIdempotentInstructions,
   compileWithSizeFallback: compileTxWithSizeFallback,
   findVoteAccounts,
+  appendBuyOrderMemo,
 } = require("../libs/txInstructions");
 const {
   createAxiomPumpfunBuyInstructions,
 } = require("../libs/axiom");
 const OKXSwapSDK = require("../libs/okxRouterV2");
+const {
+  createPumpAppBondingCurveBuyInstructions,
+} = require("../libs/pumpApp");
 const { createTroProxyInstruction } = require("../libs/trogan");
 const {
   PADRE_FEE_RECIPIENT,
@@ -566,6 +570,7 @@ class PumpFun extends Service {
         String(sendOptions.batchPlatform || "").toLowerCase() === "nozomi";
       const { blockhash } = await connection.getLatestBlockhash();
       const buyTxns = [];
+      const hasStagedOrders = wallets.some((wallet) => Boolean(wallet.buyOrderId));
       // 走 Jupiter 时不再需要曲线账户，专用路由的曲线预计算也一并跳过
       const allAxiomWallets =
         !jupRoute.useJup && wallets.every((wallet) => wallet.isAxiom);
@@ -599,6 +604,21 @@ class PumpFun extends Service {
         // Calculate each quote from the state left by the previous buy.
         sequentialAxiomBuyPrices = batchAxiomCurveAccount.getBuyPrices(quoteAmounts);
       }
+      // Pump App（pump-stables-router）直买同样只吃内盘曲线，整批都是它时共用一次链上读取
+      const allPumpAppWallets =
+        !jupRoute.useJup &&
+        wallets.length > 0 &&
+        wallets.every((wallet) => wallet.isPumpApp);
+      let batchPumpAppCurveAccount = null;
+      if (allPumpAppWallets) {
+        batchPumpAppCurveAccount = await pfSwap.getBondingCurveAccount(
+          tokenMint,
+          "processed",
+        );
+        if (!batchPumpAppCurveAccount) {
+          throw new Error(`Bonding curve account not found: ${token}`);
+        }
+      }
       // 在 blockhash 有效期开始前把 Jupiter 报价一次取全，避免逐个钱包串行等 HTTP
       const buildJupBuy = (wallet, excludeDexes) =>
         jupSwap.getBuyInstructions(ctx, {
@@ -617,6 +637,16 @@ class PumpFun extends Service {
             label: "buy",
           })
         : [];
+      // 同一个 bundle 里的多笔会按顺序吃同一条曲线，报价要阶梯推进，
+      // 否则后面几笔的 min_tokens_out 会偏乐观。按本次实际钱包列表算，兼容拆 bundle。
+      const pumpAppSequentialPrices =
+        allPumpAppWallets && wallets.length > 1
+          ? batchPumpAppCurveAccount.getBuyPrices(
+              wallets.map((wallet) =>
+                BigInt(Math.trunc(wallet.buyAmount * LAMPORTS_PER_SOL)),
+              ),
+            )
+          : null;
       for (let i = 0; i < wallets.length; i++) {
         const wallet = wallets[i];
         const keypair = wallet.keypair;
@@ -787,6 +817,51 @@ class PumpFun extends Service {
             ...createPadreNonceInstructions(user, undefined, !!nonceInfo),
             routeInstruction,
           ];
+        } else if (wallet.isPumpApp) {
+          // Pump App 直买：SOL 包成 WSOL → router 直接从 WSOL ATA 打内盘 → 关闭账户退款
+          if (jupRoute.useJup) {
+            throw new Error(
+              `Pump App buy requires a WSOL bonding curve: ${token} uses ${jupRoute.quoteMint || "another quote mint"}`,
+            );
+          }
+          const curveAccount =
+            batchPumpAppCurveAccount ||
+            (await pfSwap.getBondingCurveAccount(tokenMint, "processed"));
+          const mintInfo = await connection.getAccountInfo(tokenMint, "processed");
+          if (!mintInfo) {
+            throw new Error(`Mint account not found: ${tokenMint.toBase58()}`);
+          }
+          const buy = createPumpAppBondingCurveBuyInstructions({
+            tokenMint,
+            user,
+            buyAmount,
+            curveAccount,
+            slippageBasisPoints,
+            tokenProgramId: mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)
+              ? TOKEN_2022_PROGRAM_ID
+              : TOKEN_PROGRAM_ID,
+            expectedTokensOut: pumpAppSequentialPrices
+              ? pumpAppSequentialPrices[i]
+              : undefined,
+          });
+          console.log(
+            chalk.gray(
+              `pump app buy ${user.toBase58()} ${buy.inLamports} lamports min ${buy.minTokensOut}`,
+            ),
+          );
+          volumeIxs = [
+            ...(limit
+              ? [ComputeBudgetProgram.setComputeUnitLimit({ units: limit })]
+              : []),
+            ...(price
+              ? [
+                  ComputeBudgetProgram.setComputeUnitPrice({
+                    microLamports: price,
+                  }),
+                ]
+              : []),
+            ...buy.instructions,
+          ];
         } else {
           const buyTx = await pfSwap.buy(
             user,
@@ -864,9 +939,10 @@ class PumpFun extends Service {
         try {
           // jup 拼出来的指令要先去掉重复，运行时不允许同一笔交易出现两条
           // 完全相同的指令，否则模拟阶段就直接报 duplicate instruction
-          const preparedIxs = jupRoute.useJup
-            ? dedupeIxs(volumeIxs, `buy ${token}`)
-            : volumeIxs;
+          const preparedIxs = appendBuyOrderMemo(
+            jupRoute.useJup ? dedupeIxs(volumeIxs, `buy ${token}`) : volumeIxs,
+            wallet.buyOrderId,
+          );
           // 多跳路由容易顶到 1232 字节上限，这里按体积逐级瘦身
           const { transaction: tx, tipDropped } = compileTxWithSizeFallback({
             payerKey: user,
@@ -900,7 +976,7 @@ class PumpFun extends Service {
               new TransactionMessage({
                 payerKey: user,
                 recentBlockhash: blockhash,
-                instructions: [bundleTipIx],
+                instructions: appendBuyOrderMemo([bundleTipIx], wallet.buyOrderId),
               }).compileToV0Message(),
             );
             tipTx.sign([keypair]);
@@ -910,6 +986,7 @@ class PumpFun extends Service {
             );
           }
         } catch (error) {
+          if (hasStagedOrders) throw error;
           console.error(error.message);
           break;
         }

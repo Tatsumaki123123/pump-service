@@ -1,6 +1,6 @@
 # Wallet API
 
-这几个接口用于查询 Axiom 交易钱包、获取执行钱包私钥，以及执行 SOL 转账。
+这几个接口用于查询 Axiom 交易钱包、获取执行钱包私钥，以及执行 SOL 转账或指定代币归集。
 
 另外提供批量查询 SOL 余额接口。
 
@@ -15,6 +15,28 @@ http://localhost:8899
 ```http
 Content-Type: application/json
 ```
+
+## 指定代币归集
+
+```http
+POST /v1/execute/sweepToken
+Content-Type: application/json
+```
+
+请求体只需要 `line`（正整数线路 ID）和 `token`（Solana Mint 地址，不是代币符号或 ATA）：
+
+```json
+{ "line": 1, "token": "<代币 Mint 地址>" }
+```
+
+用 `/v1/execute/updateLineData` 在线路现有的 `walletConfig` 中，为目标项增加布尔值 `"mainWallet": true`，保留该项其余配置。归集时必须恰好有一项为 `true`；按当前批次活动钱包的 `wid`、`_id` 排序与配置数组对应。活动钱包数量与配置长度不符时拒绝转账。
+
+应用层不校验归集请求的身份，接口会实际发起链上转账。请仅在受信任的内网开放该接口和线路配置接口，不要直接暴露到公网。
+
+- 扫描当前活动批次的其他执行钱包（含仍属于该批次的非活动钱包），不扫描历史批次、其他线路、`boss`、`firstWallet` 或 `lineBots`。主钱包与零余额钱包不发交易。
+- 归集指定 Mint 的所有非零代币账户（含非 ATA）；必要时为主钱包创建该 Mint 的 ATA。交易费和所需建账户租金由来源钱包支付；不自动补 SOL，也不关闭来源账户。
+- 支持常规 SPL Token 与可直接转账的 Token-2022。不可转让或带启用转账钩子的 Mint 会被拒绝，冻结账户会报告失败。代币如有链上转账费，主钱包净到账可能小于来源扣除量。
+- `data` 返回 `mainWallet`、`destinationTokenAccount`、`decimals`、`totalDebitedRaw` 和逐钱包的 `list`。原始整数金额使用十进制字符串。`success`、`skipped`、`failed`、`partial`、`unconfirmed` 为各状态钱包数量；每个 `accounts` 条目报告单笔金额、签名及状态。`code: 0` 不代表所有转账成功；若有 `unconfirmed`，应先按签名核对再重试。
 
 ## 0. 批量查询 SOL 余额
 

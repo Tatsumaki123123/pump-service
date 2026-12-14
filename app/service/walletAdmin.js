@@ -9,6 +9,7 @@ const {
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
+  SendTransactionError,
   SystemProgram,
   TransactionMessage,
   VersionedTransaction,
@@ -16,7 +17,14 @@ const {
 const {
   createAssociatedTokenAccountIdempotentInstruction,
   createCloseAccountInstruction,
+  createTransferCheckedInstruction,
+  getAssociatedTokenAddressSync,
+  getNonTransferable,
+  getTransferHook,
   TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  unpackAccount,
+  unpackMint,
 } = require("@solana/spl-token");
 const { connection } = require("../constants");
 const { WSOL_TOKEN_ACCOUNT } = require("../constants");
@@ -87,20 +95,20 @@ function normalizeAmount(amount) {
   return { amount: lamports / LAMPORTS_PER_SOL, lamports };
 }
 
-async function waitForSignatureConfirmation(signature) {
+async function waitForSignatureConfirmation(signature, rpc = connection) {
   const deadline = Date.now() + SIGNATURE_CONFIRM_TIMEOUT_MS;
 
   while (Date.now() < deadline) {
-    const response = await connection.getSignatureStatuses(
+    const response = await rpc.getSignatureStatuses(
       [signature],
       { searchTransactionHistory: true },
     );
     const status = response?.value?.[0];
 
     if (status?.err) {
-      throw new Error(
-        `Transaction failed: ${JSON.stringify(status.err)}`,
-      );
+      const error = new Error(`Transaction failed: ${JSON.stringify(status.err)}`);
+      error.code = "TRANSACTION_FAILED";
+      throw error;
     }
 
     if (
@@ -226,6 +234,189 @@ class WalletAdmin extends Service {
         return encodeWalletKeypair(openWalletKeypair("wallet", wallet.address, wallet.privateKey));
       })
       .join("\n");
+  }
+
+  getMainWalletIndex(config, status = 409) {
+    if (!Array.isArray(config)) this.ctx.throw(status, "walletConfig must be an array");
+    let mainIndex = -1;
+    for (const [index, item] of config.entries()) {
+      if (!item || !Object.hasOwn(item, "mainWallet")) continue;
+      if (typeof item.mainWallet !== "boolean") this.ctx.throw(status, "mainWallet must be a boolean");
+      if (item.mainWallet) {
+        if (mainIndex !== -1) this.ctx.throw(status, "walletConfig cannot have multiple mainWallet: true entries");
+        mainIndex = index;
+      }
+    }
+    return mainIndex;
+  }
+
+  async sweepToken(line, token) {
+    const { ctx } = this;
+    const lineId = typeof line === "string" && /^\d+$/.test(line) ? Number(line) : line;
+    if (!Number.isSafeInteger(lineId) || lineId < 1) ctx.throw(400, "line must be a positive integer");
+    let mint;
+    try {
+      mint = new PublicKey(normalizeAddress(token, "token"));
+    } catch (error) {
+      ctx.throw(400, error.message);
+    }
+
+    try {
+      return await ctx.service.executeSwap.withBossFundsLock(lineId, (assertLock) =>
+        this.sweepTokenUnderLock(lineId, mint, assertLock), { waitMs: 0 },
+      );
+    } catch (error) {
+      if (error.code === "LINE_OPERATION_LOCKED") ctx.throw(409, "A wallet operation is already running for this line");
+      throw error;
+    }
+  }
+
+  async sweepTokenUnderLock(line, mint, assertLock, rpc = connection) {
+    const { ctx } = this;
+    const { ExecuteLine, ExecuteWallet } = ctx.model;
+    const lineData = await ExecuteLine.findOne({ lineId: line }).select("walletConfig").read("primary").lean();
+    if (!lineData) ctx.throw(404, "Line not found");
+    const config = lineData.walletConfig ?? [];
+    const mainIndex = this.getMainWalletIndex(config);
+    if (mainIndex < 0) ctx.throw(409, "walletConfig requires exactly one mainWallet: true");
+
+    const batch = await ctx.service.executeSwap.getExecuteData(line);
+    if (!batch?.walletsExist) ctx.throw(409, "No initialized active wallet batch for this line");
+    const wallets = await ExecuteWallet.find({ eid: batch.eid })
+      .select("address wid isActive +privateKey").sort({ wid: 1, _id: 1 }).read("primary").lean();
+    // Use the same ordering as line wallet settings, without letting inactive wallets shift the recipient.
+    const activeWallets = wallets.filter((wallet) => wallet.isActive === true);
+    if (activeWallets.length !== config.length) {
+      ctx.throw(409, "Active wallet count does not match walletConfig");
+    }
+    const mainWallet = activeWallets[mainIndex];
+    let recipient;
+    try {
+      recipient = openWalletKeypair("wallet", mainWallet.address, mainWallet.privateKey).publicKey;
+    } catch {
+      ctx.throw(409, "Main wallet key is missing, invalid, or does not match its address");
+    }
+
+    let mintAccount;
+    try {
+      mintAccount = await rpc.getAccountInfo(mint, "confirmed");
+    } catch {
+      ctx.throw(502, "Unable to read mint from Solana RPC");
+    }
+    const programId = mintAccount?.owner;
+    if (!programId?.equals(TOKEN_PROGRAM_ID) && !programId?.equals(TOKEN_2022_PROGRAM_ID)) {
+      ctx.throw(400, "token must be an existing SPL Token or Token-2022 mint");
+    }
+    let mintData;
+    try {
+      mintData = unpackMint(mint, mintAccount, programId);
+    } catch {
+      ctx.throw(400, "token is not a valid mint account");
+    }
+    if (!mintData.isInitialized) ctx.throw(400, "token mint is not initialized");
+    const transferHook = getTransferHook(mintData);
+    if (getNonTransferable(mintData) || (transferHook?.programId && !transferHook.programId.equals(PublicKey.default))) {
+      ctx.throw(422, "Token sweeps do not support non-transferable mints or active transfer hooks");
+    }
+    const destination = getAssociatedTokenAddressSync(mint, recipient, false, programId);
+    const list = [];
+    for (const wallet of wallets) {
+      if (wallet.address === mainWallet.address) continue;
+      list.push(await this.sweepTokenWallet(wallet, {
+        rpc, mint, recipient, destination, programId, decimals: mintData.decimals, assertLock,
+      }));
+    }
+
+    const counts = { success: 0, skipped: 0, failed: 0, partial: 0, unconfirmed: 0 };
+    let totalDebitedRaw = 0n;
+    for (const item of list) {
+      counts[item.status]++;
+      totalDebitedRaw += BigInt(item.debitedRaw);
+    }
+    return {
+      line,
+      eid: String(batch.eid),
+      token: mint.toBase58(),
+      mainWallet: mainWallet.address,
+      destinationTokenAccount: destination.toBase58(),
+      decimals: mintData.decimals,
+      total: list.length,
+      ...counts,
+      totalDebitedRaw: totalDebitedRaw.toString(),
+      list,
+    };
+  }
+
+  async sweepTokenWallet(wallet, { rpc, mint, recipient, destination, programId, decimals, assertLock }) {
+    const { address } = wallet;
+    const base = { address, debitedRaw: "0", accounts: [] };
+    let sources;
+    try {
+      const owner = new PublicKey(address);
+      const { value } = await rpc.getTokenAccountsByOwner(owner, { mint }, "confirmed");
+      sources = value.map(({ pubkey, account }) => {
+        const source = unpackAccount(pubkey, account, programId);
+        if (!source.isInitialized || !source.owner.equals(owner) || !source.mint.equals(mint)) {
+          throw new Error("Unexpected source token account");
+        }
+        return source;
+      }).filter((source) => source.amount > 0n);
+    } catch {
+      return { ...base, status: "failed", message: "Unable to read or verify wallet token accounts" };
+    }
+    if (!sources.length) return { ...base, status: "skipped", message: "No token balance" };
+    let keypair;
+    try {
+      keypair = openWalletKeypair("wallet", address, wallet.privateKey);
+    } catch {
+      return { ...base, status: "failed", message: "Wallet key is missing, invalid, or does not match its address" };
+    }
+
+    let debited = 0n;
+    for (const source of sources) {
+      const result = { tokenAccount: source.address.toBase58(), amountRaw: source.amount.toString() };
+      try {
+        if (source.isFrozen) throw new Error("Source token account is frozen");
+        const { blockhash } = await rpc.getLatestBlockhash("confirmed").catch(() => {
+          throw new Error("Unable to get a recent blockhash");
+        });
+        const instructions = [
+          createAssociatedTokenAccountIdempotentInstruction(
+            keypair.publicKey, destination, recipient, mint, programId,
+          ),
+          createTransferCheckedInstruction(
+            source.address, mint, destination, keypair.publicKey, source.amount, decimals, [], programId,
+          ),
+        ];
+        const message = new TransactionMessage({
+          payerKey: keypair.publicKey, recentBlockhash: blockhash, instructions,
+        }).compileToV0Message();
+        const transaction = new VersionedTransaction(message);
+        transaction.sign([keypair]);
+        await assertLock();
+        // Save the locally derived signature even if the send response is lost.
+        result.signature = bs58.encode(transaction.signatures[0]);
+        const signature = await rpc.sendTransaction(transaction, {
+          skipPreflight: false, preflightCommitment: "confirmed", maxRetries: 2,
+        });
+        if (signature !== result.signature) throw new Error("Unexpected transaction signature from RPC");
+        await waitForSignatureConfirmation(signature, rpc);
+        result.status = "success";
+        debited += source.amount;
+      } catch (error) {
+        const rejected = error instanceof SendTransactionError;
+        const unknown = result.signature && !rejected && error.code !== "TRANSACTION_FAILED";
+        result.status = unknown ? "unconfirmed" : "failed";
+        result.message = unknown ? "Transaction outcome is unknown; check the signature before retrying"
+          : rejected ? error.transactionError.message : error.message;
+      }
+      base.accounts.push(result);
+    }
+
+    const status = base.accounts.some((item) => item.status === "unconfirmed") ? "unconfirmed"
+      : debited === 0n ? "failed"
+      : base.accounts.some((item) => item.status === "failed") ? "partial" : "success";
+    return { ...base, debitedRaw: debited.toString(), status };
   }
 
   async transferWalletBalance(wallets) {

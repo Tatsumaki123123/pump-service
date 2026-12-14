@@ -5,6 +5,7 @@ module.exports = (app) => {
   const schema = new Schema({
     lineId: { type: Number, unique: true },
     lineName: { type: String },
+    // Positional wallet settings; token sweeps require exactly one mainWallet: true.
     walletConfig: { type: Array },
     withdrawAddress: { type: String },
     groupId: { type: Number },

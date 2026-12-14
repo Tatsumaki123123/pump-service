@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="docx-page-size" content="A4">
+<title>buyStages 配置说明</title>
+<style>
+:root {
+  --fs-h1: var(--typography-fontSize-h1, 20pt);
+  --fs-h2: var(--typography-fontSize-h2, 15pt);
+  --fs-h3: var(--typography-fontSize-h3, 13pt);
+  --fs-body: var(--typography-fontSize-body, 12pt);
+  --fs-small: var(--typography-fontSize-small, 10.5pt);
+  --ff-heading: var(--typography-fontFamily-heading, SimHei);
+  --ff-body: var(--typography-fontFamily-body, SimSun);
+  --ff-mono: var(--typography-fontFamily-mono, monospace);
+  --lh-body: var(--typography-lineHeight-body, 1.55);
+  --lh-heading: var(--typography-lineHeight-heading, 1.3);
+  --fw-bold: var(--typography-fontWeight-bold, 700);
+  --fw-normal: var(--typography-fontWeight-normal, 400);
+  --color-primary: #285C86;
+  --color-text: #263746;
+  --color-muted: #647789;
+  --color-border: #D6E0E8;
+  --color-bg: #FFFFFF;
+  --color-highlight: #3E789D;
+  --spacing-paragraph: 0.65em;
+  --spacing-section: 1.3em;
+  --spacing-block: 0.7em;
+  --margin-page: 2.2cm;
+  --page-content-width: 15.6cm;
+}
+body {
+  max-width: var(--page-content-width);
+  margin-left: auto;
+  margin-right: auto;
+  color: var(--color-text);
+  background: var(--color-bg);
+}
+section[role="body"] { padding: 0.2em 0.25em; }
+h1, h2, h3 { font-family: var(--ff-heading); font-weight: var(--fw-bold); line-height: var(--lh-heading); }
+h1 { font-size: var(--fs-h1); color: var(--color-primary); margin: 0 0 var(--spacing-section); }
+h2 { font-size: var(--fs-h2); color: var(--color-primary); margin: var(--spacing-section) 0 var(--spacing-block); }
+h3 { font-size: var(--fs-h3); color: var(--color-highlight); margin: var(--spacing-block) 0 0.35em; }
+p, li, td, th { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); }
+p { text-indent: 2em; margin: 0 0 var(--spacing-paragraph); }
+li { margin-bottom: 0.3em; }
+strong { font-weight: var(--fw-bold); }
+table { width: 100%; border-collapse: collapse; margin: 0.5em 0 0.85em; }
+th, td { border: 1px solid var(--color-border); padding: 0.35em 0.5em; text-align: left; text-indent: 0; }
+th { color: var(--color-primary); font-weight: var(--fw-bold); }
+pre, code { font-family: var(--ff-mono); font-size: var(--fs-small); }
+pre { white-space: pre-wrap; background-color: var(--color-bg); border: 1px solid var(--color-border); padding: 0.6em; }
+</style>
+</head>
+<body>
+<section role="body">
+<h1>buyStages 配置说明</h1>
+
+<h2>一、旧配置还能用吗？</h2>
+<p>能。<code>firstBuy</code>、<code>multiBuy</code>、<code>secondBuy</code>、<code>thirdBuy</code> 仍受支持，现有线路不需要迁移。新旧阶段对应关系如下。</p>
+<table>
+<thead><tr><th>旧配置字段</th><th>阶段编号</th><th>请求 type</th></tr></thead>
+<tbody>
+<tr><td><code>firstBuy</code></td><td>1</td><td><code>first</code> 或 <code>stage1</code></td></tr>
+<tr><td><code>multiBuy</code></td><td>2</td><td><code>multi</code> 或 <code>stage2</code></td></tr>
+<tr><td><code>secondBuy</code></td><td>3</td><td><code>second</code> 或 <code>stage3</code></td></tr>
+<tr><td><code>thirdBuy</code></td><td>4</td><td><code>third</code> 或 <code>stage4</code></td></tr>
+</tbody>
+</table>
+<p>旧配置仍可用布尔标记，也可使用带 <code>enable</code> 和阶段选项的对象。<code>enable</code> 仅在旧格式中维持原有含义；新版 <code>buyStages</code> 不使用它。</p>
+<pre><code>{
+  "transferAmount": 0.1,
+  "buyAmount": [0.01, 0.02],
+  "firstBuy": {
+    "enable": true,
+    "isAxiom": true,
+    "buyAmount": 0.01
+  },
+  "secondBuy": false
+}</code></pre>
+<p>例如，上例的 <code>firstBuy</code> 对应阶段 1；布尔值 <code>secondBuy: false</code> 表示不执行该旧阶段。</p>
+
+<h2>二、新格式：使用 buyStages</h2>
+<p>需要配置第 5–10 阶段，或希望把阶段写在一个数组中时，使用 <code>buyStages</code>。条目存在即启用，删除条目即停用。</p>
+<pre><code>{
+  "transferAmount": 0.1,
+  "buyStages": [
+    { "stage": 1, "isAxiom": true, "buyAmount": 0.01 },
+    { "stage": 10, "buyTimes": 2, "buyAmount": 0.01 }
+  ]
+}</code></pre>
+<p>此例配置阶段 1 和阶段 10；阶段 10 生成两笔各 0.01 SOL 的买入。</p>
+<table>
+<thead><tr><th>字段</th><th>要求与含义</th></tr></thead>
+<tbody>
+<tr><td><code>stage</code></td><td>必填整数，范围 1–10。同一钱包内不能重复，允许跳号。</td></tr>
+<tr><td><code>buyAmount</code></td><td>每阶段必填，正数或非空正数数组，单位 SOL。数组随机选一个候选金额；不会继承钱包级金额。</td></tr>
+<tr><td><code>buyTimes</code></td><td>整数 1–100，默认 1。表示该阶段生成的订单笔数。</td></tr>
+<tr><td>路由选项</td><td><code>isAxiom</code>、<code>isJup</code>、<code>isTrogan</code>、<code>isPadre</code> 等可按阶段指定。</td></tr>
+</tbody>
+</table>
+<p><code>buyStages</code> 最多 10 个条目。不要加入 <code>enable</code>；不参与买入时用 <code>"buyStages": []</code>。一般先取钱包级路由设置，再由阶段值覆盖；线路滑点优先。</p>
+
+<h2>三、新旧配置的混用规则</h2>
+<p>不同钱包可以分别使用新旧格式，不必整条线路一起迁移。同一个 <code>walletConfig</code> 配置项不能同时出现 <code>buyStages</code> 和任何旧买入字段（<code>firstBuy</code>、<code>multiBuy</code>、<code>secondBuy</code>、<code>thirdBuy</code>）；即使旧字段值为 <code>false</code> 也会被拒绝。</p>
+<p>要迁移某个钱包时，只移除该钱包项中的旧买入字段，再添加 <code>buyStages</code>。保留 <code>transferAmount</code>、<code>limit</code>、<code>price</code>、<code>fee</code> 等其他字段即可。</p>
+
+<h2>四、买入接口选择阶段</h2>
+<p>入口为 <code>POST /v1/execute/buyToken</code>，必传 <code>tid</code> 和 <code>type</code>，可选 <code>walletAddress</code>。</p>
+<ul>
+<li><code>type: "stage10"</code>：只执行阶段 10；附带 <code>walletAddress</code> 时只处理指定活动钱包。</li>
+<li><code>type: ["stage10", "stage1"]</code>：按数组顺序先执行阶段 10，再执行阶段 1。也可指定钱包。数组不允许重复阶段，包括 <code>first</code> 与 <code>stage1</code> 这种同编号别名；<code>all</code> 不可与其他阶段混用。</li>
+<li><code>type: "all"</code>：新版已配置阶段按编号升序执行，跳过未配置阶段。纯旧格式线路保留原有 AMM 路径；只指定一个旧配置钱包时仍维持原首个匹配阶段单笔行为。</li>
+</ul>
+<pre><code>{ "tid": "任务编号", "type": "stage10" }
+{ "tid": "任务编号", "type": ["stage10", "stage1"] }
+{ "tid": "任务编号", "type": "all", "walletAddress": "活动钱包地址" }</code></pre>
+
+<h2>五、firstWallet 与 autoSwap</h2>
+<p><code>firstWallet</code> 是单独的钱包设置，不是 <code>walletConfig</code> 中的普通活动钱包。其 <code>type</code> 可用 <code>stage1</code>–<code>stage10</code> 或旧阶段名（如 <code>firstBuy</code>）。批量执行时按匹配阶段及 <code>position</code> 插入；<code>position: "after"</code> 表示排在该阶段普通钱包之后。<code>isBundle: false</code> 仍走独立发送流程。</p>
+<p><code>autoSwap</code> 当前仍请求 <code>first</code>（阶段 1），不会自动遍历十个阶段。此次扩展不改变卖出配置。</p>
+
+<h2>六、余额展示与执行注意事项</h2>
+<p>新版余额接口的 <code>buyAmountArr</code> 显示阶段金额候选，<code>buyAmount</code> 是最大单笔候选金额；空阶段时为 0。它不是整轮预算，也不包含手续费估算；旧配置显示继续遵循旧规则。</p>
+<ul>
+<li>阶段之间不是原子操作。后续阶段失败不会回滚此前已提交的交易。</li>
+<li><code>buyTimes</code> 产生多笔订单。如果发送结果未知，先核对链上原交易，再决定是否处理，勿盲目重发整组。</li>
+<li>常见校验错误：阶段不在 1–10、同一钱包重复阶段、漏填正数 <code>buyAmount</code>、金额数组为空或含非正数、<code>buyTimes</code> 非整数或超出 1–100、在新版阶段加入 <code>enable</code>、同一个钱包新旧格式混用。</li>
+<li>每个 <code>walletConfig</code> 项按活动钱包顺序对应。调整数组次序前，先核对配置项对应的钱包。</li>
+</ul>
+
+<h2>七、推荐使用方式</h2>
+<p>现有线路可以继续使用 <code>firstBuy</code> 等旧字段，不必迁移。若要尝试新阶段，建议先选测试线路中的一个钱包改为 <code>buyStages</code>，核对请求阶段、金额和余额展示，再逐步迁移其他钱包。每个钱包单独切换，其他钱包可以保留旧配置。</p>
+</section>
+</body>
+</html>

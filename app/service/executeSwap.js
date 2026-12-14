@@ -1,7 +1,7 @@
 const { Service } = require("egg");
 const chalk = require("chalk");
 const { openWalletKeypair, sealWalletKeypair } = require("../utils/executeWalletCrypto");
-const { randomUUID } = require("crypto");
+const { randomBytes, randomUUID } = require("crypto");
 
 const bs58 = require("bs58");
 const {
@@ -46,6 +46,11 @@ const {
 } = require("../utils/utils");
 const { getRaydiumCpmmPoolId } = require("../utils/raydium");
 const { findLatestTrade } = require("../utils/solanaRpc");
+
+const MAX_BUY_STAGE = 10;
+const MAX_STAGE_BUY_TIMES = 100;
+const LEGACY_BUY_ORDER = ["first", "multi", "second", "third"];
+const LEGACY_BUY_KEYS = LEGACY_BUY_ORDER.map((type) => `${type}Buy`);
 
 // 内盘「有没有非 WSOL 池」需要扫一次链上 getProgramAccounts，不算便宜。
 // 同一个 token 反复 checkToken 时复用结果，避免重复扫链。
@@ -1003,14 +1008,9 @@ class ExecuteSwap extends Service {
     return true;
   }
 
-  /**
-   *
-   * @param {*} token
-   * @param {*} type,  first, second, multi
-   * @returns
-   */
   async buyToken(tid, type = "first") {
     const { ctx } = this;
+    type = this.normalizeBuyType(type);
 
     const tokenInfo = await ctx.model.ExecuteToken.findOne({ tid: tid });
     if (!tokenInfo) {
@@ -1032,14 +1032,8 @@ class ExecuteSwap extends Service {
     };
 
     const configWallets = await this.getWalletsWithLineFirstWallet(line, type);
-    const wallets = [];
-    configWallets.forEach((wallet) => {
-      const { buyTimes = 1 } = wallet;
-      for (let index = 0; index < buyTimes; index++) {
-        wallets.push(wallet);
-      }
-    });
-    if (wallets && wallets.length > 0 && token) {
+    const wallets = this.expandBuyTimes(configWallets);
+    if (wallets.length > 0 && token) {
       await this.batchBuyTokenByAmm(
         tokenInfo.amm,
         token,
@@ -1064,7 +1058,22 @@ class ExecuteSwap extends Service {
       return true;
     }
 
-    const walletAddresses = [...new Set(wallets.map((wallet) => wallet.address || wallet.keypair?.publicKey?.toBase58()).filter(Boolean))];
+    if (wallets.some((wallet) => Boolean(wallet.buyOrderId))) {
+      // Leave room for detached tips on Pump adapters' size-fallback paths.
+      const maxWallets = amm === PUMP_FUN_NAME ? 4 : 5;
+      if (wallets.length > maxWallets) {
+        for (let start = 0; start < wallets.length; start += maxWallets) {
+          const batchOptions = sendOptions.waitForAnyLanding
+            ? { ...sendOptions, waitForAnyLanding: false } : sendOptions;
+          await this.dispatchBatchBuyToken(amm, token, wallets.slice(start, start + maxWallets), type, batchOptions);
+        }
+        return true;
+      }
+    }
+
+    const walletAddresses = [...new Set(wallets.map((wallet) =>
+      wallet.address || wallet.publicKey?.toBase58() || wallet.keypair?.publicKey?.toBase58(),
+    ).filter(Boolean))];
     const markWalletsUsed = async () => this.markWalletsAsTransacted(walletAddresses);
 
     if (amm === RAYDIUM_CPMM_NAME) {
@@ -1115,7 +1124,21 @@ class ExecuteSwap extends Service {
     );
   }
 
+  expandBuyTimes(wallets) {
+    return wallets.flatMap((wallet) => {
+      const orders = [];
+      const staged = Number.isInteger(wallet.buyStage);
+      const times = wallet.buyTimes === undefined ? 1 : wallet.buyTimes;
+      for (let index = 0; index < times; index++) {
+        // Equal buys can share a blockhash. Give each configured order its own message.
+        orders.push(staged ? { ...wallet, buyOrderId: randomBytes(8).toString("hex") } : wallet);
+      }
+      return orders;
+    });
+  }
+
   getWalletBuyType(wallet) {
+    if (Number.isInteger(wallet.buyStage)) return `stage${wallet.buyStage}`;
     if (wallet.firstBuy) return "first";
     if (wallet.multiBuy) return "multi";
     if (wallet.secondBuy) return "second";
@@ -1182,6 +1205,22 @@ class ExecuteSwap extends Service {
   }
 
   async batchBuyTokenByAmm(amm, token, wallets, type, sendOptions = {}) {
+    if (type === "all" && wallets.some((wallet) => Number.isInteger(wallet.buyStage))) {
+      const groups = new Map();
+      for (const wallet of wallets) {
+        const stage = this.getWalletBuyType(wallet);
+        if (!stage) throw new Error("Wallet is missing a buy stage");
+        const number = this.getBuyStageNumber(stage);
+        if (!groups.has(number)) groups.set(number, []);
+        groups.get(number).push(wallet);
+      }
+      for (const [number, stageWallets] of [...groups].sort(([a], [b]) => a - b)) {
+        // Never pass all to adapters that still use the four legacy flags.
+        await this.batchBuyTokenByAmm(amm, token, stageWallets, `stage${number}`, sendOptions);
+      }
+      return true;
+    }
+
     const standaloneWallets = wallets.filter((wallet) =>
       this.isStandaloneFirstWalletBuy(wallet),
     );
@@ -1224,8 +1263,7 @@ class ExecuteSwap extends Service {
       return true;
     }
 
-    const stageTypes = ["first", "multi", "second", "third"];
-    for (const stageType of stageTypes) {
+    for (const stageType of LEGACY_BUY_ORDER) {
       const stageWallets = wallets.filter(
         (wallet) => this.getWalletBuyType(wallet) === stageType,
       );
@@ -1267,9 +1305,22 @@ class ExecuteSwap extends Service {
 
     return true;
   }
-  async buyTokenArr(tid, types) {
-    for (const type of types) {
-      await this.buyToken(tid, type);
+  async buyTokenArr(tid, types, walletAddress) {
+    if (!Array.isArray(types) || types.length === 0 || types.length > MAX_BUY_STAGE) {
+      const error = new Error(`Buy type array must contain 1 to ${MAX_BUY_STAGE} stages`);
+      error.status = 400;
+      throw error;
+    }
+    const normalized = types.map((type) => this.normalizeBuyType(type));
+    const unique = new Set(normalized.map((type) => type === "all" ? type : this.getBuyStageNumber(type)));
+    if (unique.size !== normalized.length || (unique.has("all") && unique.size > 1)) {
+      const error = new Error("Buy type array cannot repeat stages or combine all with another stage");
+      error.status = 400;
+      throw error;
+    }
+    for (const type of normalized) {
+      if (walletAddress) await this.buyTokenByWallet(tid, walletAddress, type);
+      else await this.buyToken(tid, type);
     }
     return true;
   }
@@ -1336,62 +1387,26 @@ class ExecuteSwap extends Service {
     }
   }
 
-  async buyTokenByWallet(tid, walletAddress) {
+  async buyTokenByWallet(tid, walletAddress, type = "all") {
     const { ctx } = this;
+    type = this.normalizeBuyType(type);
     const tokenInfo = await ctx.model.ExecuteToken.findOne({ tid: tid });
-    if (!tokenInfo) {
-      throw new Error("Token  not checked");
-    }
-    const token = tokenInfo.token;
-    console.log(chalk.green(`Step 3: Buy ${token}, ${walletAddress} `));
-    const lineData = await ctx.model.ExecuteLine.findOne({ lineId: tokenInfo.line })
+    if (!tokenInfo) throw new Error("Token  not checked");
+    if (tokenInfo.status === "end") throw new Error("You have sell all,  Please check and start new Token");
+    const { token, line, amm } = tokenInfo;
+    const lineData = await ctx.model.ExecuteLine.findOne({ lineId: line })
       .select("batchPlatform")
       .lean();
     const sendOptions = { batchPlatform: lineData?.batchPlatform };
-    const wallets = await this.getWalletsWithConfig(tokenInfo.line);
-    const wallet = wallets.find(
-      (item) => item.publicKey.toBase58() === walletAddress,
+    const wallets = (await this.getWalletsWithConfig(line, type)).filter(
+      (wallet) => wallet.publicKey.toBase58() === walletAddress,
     );
-    if (wallet) {
-      const selectedWallets = [wallet];
-      if (tokenInfo.amm === RAYDIUM_CPMM_NAME) {
-        await ctx.service.raydiumCpmm.batchBuyToken(
-          token,
-          selectedWallets,
-          "",
-          sendOptions,
-        );
-      } else if (tokenInfo.amm === RAYDIUM_LANUCH_NAME) {
-        await ctx.service.raydiumLaunch.batchBuyToken(
-          token,
-          selectedWallets,
-          "",
-          sendOptions,
-        );
-      } else if (tokenInfo.amm === PUMP_AMM_NAME) {
-        await ctx.service.pumpAMM.batchBuyToken(
-          token,
-          selectedWallets,
-          "",
-          sendOptions,
-        );
-      } else if (tokenInfo.amm === PUMP_FUN_NAME) {
-        await ctx.service.pumpfun.batchBuyToken(
-          token,
-          selectedWallets,
-          "",
-          sendOptions,
-        );
-      } else {
-        throw new Error("Not amm");
-      }
-      await this.markWalletsAsTransacted([
-        wallet.address || wallet.publicKey?.toBase58() || wallet.keypair?.publicKey?.toBase58(),
-      ]);
-      return true;
-    } else {
-      throw new Error("There are not wallets to buy");
+    if (!wallets.length || !token) throw new Error("There are not wallets to buy");
+    if (type === "all" && !wallets.some((wallet) => Number.isInteger(wallet.buyStage))) {
+      // Preserve the original first-match single order for legacy wallets using all.
+      return this.dispatchBatchBuyToken(amm, token, [wallets[0]], "", sendOptions);
     }
+    return this.batchBuyTokenByAmm(amm, token, this.expandBuyTimes(wallets), type, sendOptions);
   }
 
   async sellTokenByWallet(tid, walletAddress, percent = 100) {
@@ -1491,6 +1506,61 @@ class ExecuteSwap extends Service {
     throw new Error(
       "sellRatio must be between 0 and 1, or between 0 and 100 percent",
     );
+  }
+
+  normalizeBuyType(value = "first") {
+    const type = typeof value === "string" ? this.normalizeStageType(value) : "";
+    if (type === "all" || LEGACY_BUY_ORDER.includes(type) || /^stage(?:[1-9]|10)$/.test(type)) return type;
+    const error = new Error("Invalid buy type; use first, multi, second, third, stage1–stage10, or all");
+    error.status = 400;
+    throw error;
+  }
+
+  getBuyStageNumber(type) {
+    const legacyIndex = LEGACY_BUY_ORDER.indexOf(type);
+    if (legacyIndex !== -1) return legacyIndex + 1;
+    return Number(type.slice(5));
+  }
+
+  readWalletBuyStages(config, label = "walletConfig") {
+    if (!config || !Object.hasOwn(config, "buyStages")) return null;
+    const { buyStages } = config;
+    if (!Array.isArray(buyStages) || buyStages.length > MAX_BUY_STAGE) {
+      throw new Error(`${label}.buyStages must be an array with at most ${MAX_BUY_STAGE} entries`);
+    }
+    if (LEGACY_BUY_KEYS.some((key) => Object.hasOwn(config, key))) {
+      throw new Error(`${label}.buyStages cannot be combined with firstBuy, multiBuy, secondBuy or thirdBuy`);
+    }
+
+    const seen = new Set();
+    for (const [index, entry] of buyStages.entries()) {
+      const path = `${label}.buyStages[${index}]`;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${path} must be an object`);
+      const { stage, buyAmount, buyTimes } = entry;
+      if (!Number.isInteger(stage) || stage < 1 || stage > MAX_BUY_STAGE) {
+        throw new Error(`${path}.stage must be an integer from 1 to ${MAX_BUY_STAGE}`);
+      }
+      if (seen.has(stage)) throw new Error(`${path}.stage duplicates stage ${stage}`);
+      seen.add(stage);
+      if (Object.hasOwn(entry, "enable")) throw new Error(`${path}.enable is not supported; remove the entry to disable it`);
+      const amounts = Array.isArray(buyAmount) ? buyAmount : [buyAmount];
+      if (!Object.hasOwn(entry, "buyAmount") || !amounts.length ||
+          !amounts.every((amount) => typeof amount === "number" && Number.isFinite(amount) && amount > 0)) {
+        throw new Error(`${path}.buyAmount is required and must be a positive number or a non-empty array of positive numbers`);
+      }
+      if (Object.hasOwn(entry, "buyTimes")) this.validateStageBuyTimes(buyTimes, path);
+    }
+    return [...buyStages].sort((a, b) => a.stage - b.stage);
+  }
+
+  validateStageBuyTimes(buyTimes, path) {
+    if (!Number.isInteger(buyTimes) || buyTimes < 1 || buyTimes > MAX_STAGE_BUY_TIMES) {
+      throw new Error(`${path}.buyTimes must be an integer from 1 to ${MAX_STAGE_BUY_TIMES}`);
+    }
+  }
+
+  validateWalletBuyStages(walletConfig) {
+    walletConfig.forEach((config, index) => this.readWalletBuyStages(config, `walletConfig[${index}]`));
   }
 
   resolveStageBuyAmount(value, defaultBuyAmount, stageKey) {
@@ -1640,6 +1710,7 @@ class ExecuteSwap extends Service {
     const stagePadre = buyStages.some(
       (stage) => stage.isPadre === true || stage.isPardre === true,
     );
+    const stagePumpApp = buyStages.some((stage) => stage.isPumpApp === true);
     return {
       ...config,
       isDflow:
@@ -1649,6 +1720,7 @@ class ExecuteSwap extends Service {
       isJup: config.isJup ?? stageJup,
       isTrogan: config.isTrogan ?? config.isTragon ?? stageTrogan,
       isPadre: config.isPadre ?? config.isPardre ?? stagePadre,
+      isPumpApp: config.isPumpApp ?? stagePumpApp,
     };
   }
   /**
@@ -1684,40 +1756,61 @@ class ExecuteSwap extends Service {
   }
 
   async getWalletsWithConfig(line, type = "all") {
-    console.log(chalk.green("getWalletsWithConfig:", line, type));
+    const buyType = this.normalizeBuyType(type);
+    const stageNumber = buyType === "all" ? null : this.getBuyStageNumber(buyType);
     const wallets = await this.getWallets(line);
     const walletConfigs = await this.getWalletConfig(line);
     const lineSlippage = await this.getLineSlippage(line);
-    const data = walletConfigs.flatMap((config, index) => {
-      const wallet = wallets[index];
-      if (type === "all") {
-        return ["first", "second", "third", "multi"]
-          .map((stageType) => this.getBuyStageConfig(config, stageType))
-          .filter((stage) => stage.enable)
-          .map((stage) => ({
-            ...wallet,
-            ...stage.config,
-            ...(lineSlippage === undefined
-              ? {}
-              : { slippage: lineSlippage }),
-            stageEnable: true,
-          }));
-      }
-      const stage = this.getBuyStageConfig(config, type);
-      return [
-        {
-          ...wallet,
-          ...stage.config,
-          ...(lineSlippage === undefined ? {} : { slippage: lineSlippage }),
-          stageEnable: stage.enable,
-        },
-      ];
-    });
+    const slippageOverride = lineSlippage === undefined ? {} : { slippage: lineSlippage };
 
-    let newWallets = data
-      .filter((wallet) => wallet.stageEnable)
-      .map((wallet) => this.normalizeWalletRouting(wallet));
-    return newWallets;
+    return walletConfigs.flatMap((config, index) => {
+      const wallet = wallets[index];
+      const stages = this.readWalletBuyStages(config, `walletConfig[${index}]`);
+      if (stages !== null) {
+        const selected = stageNumber === null ? stages : stages.filter((stage) => stage.stage === stageNumber);
+        if (selected.length && !wallet) throw new Error(`No active wallet for walletConfig[${index}]`);
+        const { buyStages, privateKey: walletPrivateKey, ...defaults } = config;
+        return selected.map(({ stage, buyAmount, buyTimes = 1, privateKey, ...overrides }) => {
+          const isDflow = overrides.isDflow ?? overrides.isDlfow ?? defaults.isDflow ?? defaults.isDlfow ?? false;
+          const isTrogan = overrides.isTrogan ?? overrides.isTragon ?? defaults.isTrogan ?? defaults.isTragon ?? false;
+          const isPadre = overrides.isPadre ?? overrides.isPardre ?? defaults.isPadre ?? defaults.isPardre ?? false;
+          const isPumpApp = overrides.isPumpApp ?? defaults.isPumpApp ?? false;
+          return {
+            ...defaults,
+            ...overrides,
+            ...wallet,
+            ...this.resolveStageBuyAmount(buyAmount, undefined, `stage${stage}`),
+            ...slippageOverride,
+            isDflow,
+            isDlfow: isDflow,
+            isTrogan,
+            isTragon: isTrogan,
+            isPadre,
+            isPardre: isPadre,
+            isPumpApp,
+            isFirstWallet: false,
+            buyStage: stage,
+            buyTimes,
+            stageEnable: true,
+          };
+        });
+      }
+
+      const legacyTypes = buyType === "all" ? ["first", "second", "third", "multi"]
+        : [LEGACY_BUY_ORDER[stageNumber - 1]].filter(Boolean);
+      return legacyTypes.map((legacyType) => this.getBuyStageConfig(config ?? {}, legacyType))
+        .filter((stage) => stage.enable)
+        .map((stage) => {
+          if (!wallet) throw new Error(`No active wallet for walletConfig[${index}]`);
+          return this.normalizeWalletRouting({
+            ...stage.config,
+            ...wallet,
+            ...slippageOverride,
+            buyStage: undefined,
+            stageEnable: true,
+          });
+        });
+    });
   }
 
   async getWalletWithSellConfig(line, walletAddress, sellRatio = 1) {
@@ -1876,45 +1969,39 @@ class ExecuteSwap extends Service {
       keypair,
       ...(lineSlippage === undefined ? {} : { slippage: lineSlippage }),
       isDflow: config.isDflow ?? config.isDlfow ?? false,
+      isPumpApp: config.isPumpApp ?? false,
       isFirstWallet: true,
       isBundle: firstWallet.isBundle !== false,
     };
   }
 
   async getWalletsWithLineFirstWallet(line, type = "all") {
-    let newWallets = await this.getWalletsWithConfig(line, type);
-    const lineData = await this.ctx.model.ExecuteLine.findOne({
-      lineId: line,
-    }).lean();
+    type = this.normalizeBuyType(type);
+    const wallets = await this.getWalletsWithConfig(line, type);
+    const lineData = await this.ctx.model.ExecuteLine.findOne({ lineId: line }).lean();
     const { firstWallet, needFirstWallet } = lineData;
-    if (firstWallet && needFirstWallet) {
-      const firstType = this.normalizeStageType(firstWallet.type);
-      const typeKey = `${firstType}Buy`;
-      if (type === firstType || type === "all") {
-        const lineSlippage = this.normalizeLineSlippage(lineData.slippage);
-        const firstWalletConfig = this.buildFirstWalletConfig(
-          firstWallet,
-          lineSlippage,
-        );
-        firstWalletConfig[typeKey] = true;
-        if (firstWallet.position === "after") {
-          if (type === "all") {
-            const insertIndex =
-              newWallets.findLastIndex((wallet) => wallet[typeKey]) + 1;
-            newWallets = [
-              ...newWallets.slice(0, insertIndex),
-              firstWalletConfig,
-              ...newWallets.slice(insertIndex),
-            ];
-          } else {
-            newWallets = [...newWallets, firstWalletConfig];
-          }
-        } else {
-          newWallets = [firstWalletConfig, ...newWallets];
-        }
-      }
+    if (!firstWallet || !needFirstWallet) return wallets;
+
+    const firstType = this.normalizeBuyType(firstWallet.type);
+    if (firstType === "all") throw new Error("firstWallet.type must select one buy stage");
+    const firstStage = this.getBuyStageNumber(firstType);
+    if (type !== "all" && this.getBuyStageNumber(type) !== firstStage) return wallets;
+
+    const lineSlippage = this.normalizeLineSlippage(lineData.slippage);
+    const firstWalletConfig = this.buildFirstWalletConfig(firstWallet, lineSlippage);
+    const legacyType = LEGACY_BUY_ORDER.includes(firstType);
+    for (const key of LEGACY_BUY_KEYS) firstWalletConfig[key] = legacyType && key === `${firstType}Buy`;
+    firstWalletConfig.buyStage = legacyType ? undefined : firstStage;
+    if (!legacyType && Object.hasOwn(firstWalletConfig, "buyTimes")) {
+      this.validateStageBuyTimes(firstWalletConfig.buyTimes, "firstWallet");
     }
-    return newWallets;
+    if (firstWallet.position !== "after") return [firstWalletConfig, ...wallets];
+    if (type !== "all") return [...wallets, firstWalletConfig];
+
+    const insertIndex = wallets.findLastIndex((wallet) =>
+      this.getBuyStageNumber(this.getWalletBuyType(wallet)) === firstStage,
+    ) + 1;
+    return [...wallets.slice(0, insertIndex), firstWalletConfig, ...wallets.slice(insertIndex)];
   }
 
   async getBossWithBalance(line) {
@@ -1952,7 +2039,15 @@ class ExecuteSwap extends Service {
     };
   }
 
-  getWalletBalanceBuyAmount(config = {}) {
+  getConfiguredStageBuyAmounts(config) {
+    const stages = this.readWalletBuyStages(config);
+    return stages?.flatMap((stage) => stage.buyAmount) ?? null;
+  }
+
+  getWalletBalanceBuyAmount(config = {}, stageAmounts = this.getConfiguredStageBuyAmounts(config)) {
+    if (stageAmounts !== null) {
+      return stageAmounts.reduce((max, amount) => Math.max(max, amount), 0);
+    }
     const amounts = [];
     const addAmount = (value) => {
       if (typeof value === "number") {
@@ -1983,10 +2078,8 @@ class ExecuteSwap extends Service {
     const walletConfigs = await this.getWalletConfig(line);
     const seenAddresses = new Set();
 
-    const uniqueWallets = wallets.filter((wallet) => {
-      if (seenAddresses.has(wallet.address)) {
-        return false;
-      }
+    const uniqueWallets = wallets.map((wallet, index) => ({ wallet, index })).filter(({ wallet }) => {
+      if (seenAddresses.has(wallet.address)) return false;
       seenAddresses.add(wallet.address);
       return true;
     });
@@ -1998,23 +2091,20 @@ class ExecuteSwap extends Service {
 
       const rawConfig = walletConfigs[index] || {};
       const { stageEnable, ...config } = rawConfig;
+      const stageAmounts = this.getConfiguredStageBuyAmounts(config);
       const balance = await connection.getBalance(wallet.publicKey);
       const { privateKey, keypair, ...other } = wallet;
 
       return {
         ...other,
         ...config,
-        buyAmount: this.getWalletBalanceBuyAmount(config),
-        buyAmountArr: Array.isArray(config.buyAmount)
-          ? config.buyAmount.filter((item) => typeof item === "number")
-          : [config.buyAmount].filter((item) => typeof item === "number"),
+        buyAmount: this.getWalletBalanceBuyAmount(config, stageAmounts),
+        buyAmountArr: stageAmounts ?? [config.buyAmount].flat().filter((item) => typeof item === "number"),
         balance: balance / LAMPORTS_PER_SOL,
       };
     };
 
-    const arr = uniqueWallets.map((wallet, index) =>
-      getWalletBalance(wallet, index),
-    );
+    const arr = uniqueWallets.map(({ wallet, index }) => getWalletBalance(wallet, index));
     return Promise.all(arr);
   }
 
