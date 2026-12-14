@@ -304,7 +304,37 @@ describe("executeSwap numbered buy stages", () => {
     assert.deepEqual(status, []);
   });
 
-  it("shows new amounts without falling back to a wallet-level amount", async () => {
+  it("returns only the public wallet summary fields by default through the controller", async () => {
+    const single = { stage: 1, amount: 0.01, isAxiom: true };
+    const multiple = [{ stage: 10, amount: [0.01, 0.02], buyTimes: 2 }, single];
+    const { service, wallets } = fixture([
+      { address: "not-the-active-wallet", mainWallet: true, transferAmount: 2, limit: 200000, price: 0,
+        fee: 0.00001, privateKey: "test-only", buyStages: single },
+      { transferAmount: 0, buyStages: multiple },
+      { firstSell: true },
+    ]);
+    const controller = Object.create(Controller.prototype);
+    controller.ctx = { request: { body: { line: 1 } }, service: { executeSwap: service } };
+    const original = connection.getBalance;
+    const balanceCalls = [];
+    connection.getBalance = async (publicKey) => {
+      balanceCalls.push(publicKey.toBase58());
+      return balanceCalls.length === 1 ? 688_715_348 : 0;
+    };
+    try {
+      await controller.getWallets();
+      assert.deepEqual(balanceCalls, wallets.map(({ address }) => address));
+      assert.deepEqual(controller.ctx.body, { code: 0, data: [
+        { address: wallets[0].address, balance: 0.688715348, mainWallet: true, transferAmount: 2, buyStages: single },
+        { address: wallets[1].address, balance: 0, mainWallet: false, transferAmount: 0, buyStages: multiple },
+        { address: wallets[2].address, balance: 0, mainWallet: false, transferAmount: null, buyStages: [] },
+      ] });
+    } finally {
+      connection.getBalance = original;
+    }
+  });
+
+  it("retains internal balance and maximum buy amounts without falling back to a wallet-level amount", async () => {
     const { service } = fixture([
       { buyStages: [{ stage: 10, amount: [0.02, 0.03] }, { stage: 1, amount: 0.01 }] },
       { buyStages: { stage: 1, amount: [0.02, 0.03] } },

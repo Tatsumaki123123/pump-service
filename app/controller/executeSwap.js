@@ -172,7 +172,7 @@ class ExecuteSwap extends BaseController {
     const { ctx } = this;
     const { line } = ctx.request.body;
     if (line) {
-      const res = await ctx.service.executeSwap.getWalletsWithBalance(line);
+      const res = await ctx.service.executeSwap.getWalletsWithBalance(line, { summary: true });
       this.success(res);
     } else {
       this.fail("params error");

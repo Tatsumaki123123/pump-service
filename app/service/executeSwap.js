@@ -1848,7 +1848,7 @@ class ExecuteSwap extends Service {
     };
   }
 
-  async getWalletsWithBalance(line) {
+  async getWalletsWithBalance(line, { summary = false } = {}) {
     const wallets = await this.getWallets(line);
     const walletConfigs = await this.getWalletConfig(line);
     const seenAddresses = new Set();
@@ -1866,16 +1866,26 @@ class ExecuteSwap extends Service {
 
       const rawConfig = walletConfigs[index] || {};
       const { stageEnable, ...config } = rawConfig;
-      const stageAmounts = this.readWalletBuyStages(config, `walletConfig[${index}]`).flatMap(({ amount }) => amount);
-      const balance = await connection.getBalance(wallet.publicKey);
-      const { privateKey, keypair, ...other } = wallet;
+      const stages = this.readWalletBuyStages(config, `walletConfig[${index}]`);
+      const balance = (await connection.getBalance(wallet.publicKey)) / LAMPORTS_PER_SOL;
+      if (summary) {
+        return {
+          address: wallet.address,
+          balance,
+          mainWallet: config.mainWallet === true,
+          transferAmount: config.transferAmount ?? null,
+          buyStages: config.buyStages ?? [],
+        };
+      }
 
+      const stageAmounts = stages.flatMap(({ amount }) => amount);
+      const { privateKey, keypair, ...other } = wallet;
       return {
         ...other,
         ...config,
         buyAmount: stageAmounts.reduce((max, amount) => Math.max(max, amount), 0),
         buyAmountArr: stageAmounts,
-        balance: balance / LAMPORTS_PER_SOL,
+        balance,
       };
     };
 

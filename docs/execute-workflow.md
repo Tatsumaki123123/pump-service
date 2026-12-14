@@ -284,7 +284,8 @@ pending --买入成功--> buy --全部卖出--> sell
 - `stage` 是 `1–10` 的整数，允许跳号，同一钱包内不能重复。存在即启用，不支持 `enable`；省略 `buyStages` 或配置 `[]` 表示不参与买入。
 - `amount` 必填，单位为 SOL。可用正数或非空正数数组；数组会为当前钱包和阶段随机选一个候选金额。`buyTimes` 默认 `1`，允许 `1–100` 的整数，重复订单使用该次选定金额。`isAxiom` 等阶段选项及线路滑点优先规则保留。
 - 旧的 `firstBuy`、`multiBuy`、`secondBuy`、`thirdBuy` 配置按原阶段编号迁移为 `1`、`2`、`3`、`4`。旧阶段为关闭状态时直接省略；`buyAmount` 改为阶段内的 `amount`，不再继承钱包级金额。数据库已有配置需在部署前迁移。
-- 钱包余额接口的响应字段保持 `buyAmountArr`（所有阶段金额候选）和 `buyAmount`（最大单笔候选；无阶段为 `0`），不是配置字段，也不是整轮预算。
+- `POST /v1/execute/getWallets`（请求仍为 `{ "line": 线路编号 }`）的 `data` 为当前批次活动钱包数组，每项只返回 `address`、`balance`、`mainWallet`、`transferAmount`、`buyStages`。`balance` 和配置好的 `transferAmount` 单位为 SOL；没配置补款金额时为 `null`。`mainWallet` 始终是布尔值；`buyStages` 保留对象或数组原形态，未配置时返回 `[]`。
+- 钱包列表不再返回重复的 `publicKey`、派生的 `buyAmount`/`buyAmountArr`，也不返回 `limit`、`price`、`fee` 等内部参数。前端读取买入金额请用各阶段的 `amount`（单个对象可按单项数组处理）；内部余额检查仍使用最大单笔候选金额，不代表整轮预算。
 
 请求方式：
 
