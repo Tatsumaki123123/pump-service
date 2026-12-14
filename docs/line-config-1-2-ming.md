@@ -76,9 +76,11 @@
 
 ```json
 {
-  "buyStages": [{ "stage": 1, "amount": 1.85, "isDflow": true, "isTragon": true }]
+  "buyStages": { "stage": 1, "amount": 1.85, "isDflow": true, "isTragon": true }
 }
 ```
+
+只配置一个阶段时可用对象，也可写成只有一项的数组；多个阶段用数组。
 
 - `stage: 1`：钱包参加 `stage1` 买入阶段；条目存在即启用，无需 `enable`。
 - `amount`：买入使用的 SOL 数量，不是 token 数量。

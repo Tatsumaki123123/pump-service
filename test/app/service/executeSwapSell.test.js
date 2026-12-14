@@ -24,7 +24,7 @@ describe("executeSwap single-wallet sell", () => {
         firstWallet: { address: Keypair.generate().publicKey.toBase58() },
         walletConfig: [
           { price: 10, isJup: false },
-          { price: 20, slippage: 0.05, buyStages: [{ stage: 10, amount: 0.01, isJup: true }] },
+          { price: 20, slippage: 0.05, buyStages: { stage: 10, amount: 0.01, isJup: true } },
         ],
       },
       [

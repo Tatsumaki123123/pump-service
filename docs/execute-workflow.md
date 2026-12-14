@@ -280,6 +280,7 @@ pending --买入成功--> buy --全部卖出--> sell
 }
 ```
 
+- `buyStages` 可写成上面的数组，也可用单个阶段对象，例如 `"buyStages": { "stage": 1, "amount": 0.1, "isAxiom": true }`，等价于只含一项的数组。`walletConfig` 仍为钱包数组，`firstWallet.buyStages` 同样支持两种写法。
 - `stage` 是 `1–10` 的整数，允许跳号，同一钱包内不能重复。存在即启用，不支持 `enable`；省略 `buyStages` 或配置 `[]` 表示不参与买入。
 - `amount` 必填，单位为 SOL。可用正数或非空正数数组；数组会为当前钱包和阶段随机选一个候选金额。`buyTimes` 默认 `1`，允许 `1–100` 的整数，重复订单使用该次选定金额。`isAxiom` 等阶段选项及线路滑点优先规则保留。
 - 旧的 `firstBuy`、`multiBuy`、`secondBuy`、`thirdBuy` 配置按原阶段编号迁移为 `1`、`2`、`3`、`4`。旧阶段为关闭状态时直接省略；`buyAmount` 改为阶段内的 `amount`，不再继承钱包级金额。数据库已有配置需在部署前迁移。

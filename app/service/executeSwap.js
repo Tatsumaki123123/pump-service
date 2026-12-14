@@ -52,6 +52,11 @@ const MAX_STAGE_BUY_TIMES = 100;
 const BUY_TYPE_ALIASES = new Map([["first", "stage1"], ["multi", "stage2"], ["second", "stage3"], ["third", "stage4"]]);
 const REMOVED_BUY_CONFIG_KEYS = ["firstBuy", "multiBuy", "secondBuy", "thirdBuy", "buyAmount"];
 
+function asBuyStageList(value) {
+  if (Array.isArray(value)) return value;
+  return value && typeof value === "object" ? [value] : null;
+}
+
 // 内盘「有没有非 WSOL 池」需要扫一次链上 getProgramAccounts，不算便宜。
 // 同一个 token 反复 checkToken 时复用结果，避免重复扫链。
 const PUMP_QUOTE_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -1437,13 +1442,14 @@ class ExecuteSwap extends Service {
     }
     if (!Object.hasOwn(config, "buyStages")) return [];
     const { buyStages } = config;
-    if (!Array.isArray(buyStages) || buyStages.length > MAX_BUY_STAGE) {
-      throw new Error(`${label}.buyStages must be an array with at most ${MAX_BUY_STAGE} entries`);
+    const stages = asBuyStageList(buyStages);
+    if (!stages || stages.length > MAX_BUY_STAGE) {
+      throw new Error(`${label}.buyStages must be a stage object or an array with at most ${MAX_BUY_STAGE} entries`);
     }
 
     const seen = new Set();
-    for (const [index, entry] of buyStages.entries()) {
-      const path = `${label}.buyStages[${index}]`;
+    for (const [index, entry] of stages.entries()) {
+      const path = Array.isArray(buyStages) ? `${label}.buyStages[${index}]` : `${label}.buyStages`;
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${path} must be an object`);
       const { stage, amount, buyTimes } = entry;
       if (!Number.isInteger(stage) || stage < 1 || stage > MAX_BUY_STAGE) {
@@ -1461,7 +1467,7 @@ class ExecuteSwap extends Service {
       }
       if (Object.hasOwn(entry, "buyTimes")) this.validateStageBuyTimes(buyTimes, path);
     }
-    return [...buyStages].sort((a, b) => a.stage - b.stage);
+    return [...stages].sort((a, b) => a.stage - b.stage);
   }
 
   validateStageBuyTimes(buyTimes, path) {
@@ -1553,7 +1559,7 @@ class ExecuteSwap extends Service {
 
   normalizeWalletRouting(config) {
     // Selling does not require a valid buy configuration; reuse routing flags only.
-    const buyStages = Array.isArray(config.buyStages) ? config.buyStages.filter(Boolean) : [];
+    const buyStages = (asBuyStageList(config.buyStages) ?? []).filter(Boolean);
     const stageDflow = buyStages.some(
       (stage) => stage.isDflow === true || stage.isDlfow === true,
     );
