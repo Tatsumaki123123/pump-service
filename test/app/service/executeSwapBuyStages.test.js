@@ -10,7 +10,7 @@ process.env.JITO_RPC ||= "http://127.0.0.1:8899";
 
 const { connection } = require("../../../app/constants");
 const { TOKEN_PROGRAM_ID } = require("@solana/spl-token");
-const { appendBuyOrderMemo } = require("../../../app/libs/txInstructions");
+const { appendBuyOrderMemo, configuredFeeLamports } = require("../../../app/libs/txInstructions");
 const Jupiter = require("../../../app/libs/jup");
 const PumpAMM = require("../../../app/service/pumpAMM");
 const PumpFun = require("../../../app/service/pumpfun");
@@ -44,6 +44,94 @@ function firstWallet(fields = {}) {
   const keypair = Keypair.generate();
   return { address: keypair.publicKey.toBase58(), privateKey: bs58.encode(keypair.secretKey), ...fields };
 }
+
+describe("executeSwap line trade configuration", () => {
+  const defaults = { limit: 200000, price: 0, fee: 0.00001 };
+
+  function configController(lineData) {
+    const { service } = fixture([]);
+    const writes = [];
+    let locked = false;
+    service.withBossGenerationLock = async (line, action, options) => {
+      assert.equal(line, 1);
+      assert.deepEqual(options, { waitMs: 0 });
+      locked = true;
+      try { return await action(async () => assert.equal(locked, true)); }
+      finally { locked = false; }
+    };
+    const controller = Object.create(Controller.prototype);
+    controller.ctx = {
+      request: { body: {} },
+      throw: (status, message) => { throw Object.assign(new Error(message), { status }); },
+      service: { executeSwap: service, walletAdmin: { getMainWalletIndex: Array.isArray } },
+      model: { ExecuteLine: {
+        findOne: () => ({ read() { return this; }, lean: async () => lineData }),
+        updateOne: async (filter, change) => {
+          assert.equal(locked, true);
+          assert.deepEqual(filter, { lineId: 1 });
+          writes.push(structuredClone(change));
+          Object.assign(lineData, change.$set);
+          for (const key of Object.keys(change.$unset ?? {})) delete lineData[key];
+        },
+      } },
+    };
+    const call = (data) => {
+      controller.ctx.request.body = { line: 1, data: JSON.stringify(data) };
+      return controller.updateLineData();
+    };
+    return { call, controller, writes };
+  }
+
+  it("migrates old settings atomically, preserves optional values and returns the new shape", async () => {
+    const { call, controller, writes } = configController({
+      walletConfig: [{ ...defaults, mainWallet: true }], slippage: 0.2, batchPlatform: "quickNode",
+      firstWallet: { address: "test-address", privateKey: "test-only" },
+    });
+    await call();
+    assert.equal(JSON.parse(controller.ctx.body.data).slippage, 0.2);
+    await assert.rejects(() => call({ tradeConfig: defaults }), { status: 400, message: /walletConfig\[0\]\.limit/ });
+    assert.deepEqual(writes, []);
+    const walletConfig = [{ mainWallet: true, buyStages: { stage: 1, amount: 0.1 } }];
+    const tradeConfig = { ...defaults, slippage: 0, batchPlatform: "quickNode" };
+    await call({ tradeConfig: { ...defaults, slippage: 0 }, walletConfig });
+    assert.deepEqual(writes[0], { $set: { tradeConfig, walletConfig }, $unset: { slippage: 1, batchPlatform: 1 } });
+    assert.deepEqual(controller.ctx.body, { code: 0, data: true });
+    await call();
+    const data = JSON.parse(controller.ctx.body.data);
+    assert.deepEqual(data.tradeConfig, tradeConfig);
+    assert.deepEqual(data.walletConfig, walletConfig);
+    assert.deepEqual(data.firstWallet, { address: "test-address" });
+    assert.equal(Object.hasOwn(data, "slippage") || Object.hasOwn(data, "batchPlatform"), false);
+    await call({ tradeConfig: { ...defaults, price: 20 } });
+    assert.deepEqual(writes[1].$set, { tradeConfig: { ...defaults, price: 20 } });
+    await assert.rejects(() => call({ slippage: 0.5 }), { status: 400, message: /tradeConfig\.slippage/ });
+    await assert.rejects(() => call({ walletConfig: [{ buyStages: { stage: 1, amount: 1, price: 1 } }] }), {
+      status: 400, message: /buyStages\.price/,
+    });
+    await assert.rejects(() => call({ walletConfig: [{ firstSell: { enable: true, fee: 0 } }] }), {
+      status: 400, message: /firstSell\.fee/,
+    });
+    assert.equal(writes.length, 2);
+  });
+
+  it("rejects invalid values, obsolete keys, and conflicting locations before writing", async () => {
+    const { call, writes } = configController({ walletConfig: [] });
+    for (const tradeConfig of [null, [], {}, { ...defaults, limit: 0 }, { ...defaults, limit: 2 ** 32 },
+      { ...defaults, price: -1 }, { ...defaults, price: "0" }, { ...defaults, fee: 0.0000000001 },
+      { ...defaults, slippage: 1.01 }, { ...defaults, slippage: "0.5" }, { ...defaults, slippage: null },
+      { ...defaults, batchPlatform: " " }, { ...defaults, batchPlatform: false }, { ...defaults, extra: true }]) {
+      await assert.rejects(() => call({ tradeConfig }), { status: 400, message: /tradeConfig/ });
+    }
+    await assert.rejects(() => call({ txConfig: defaults }), { status: 400, message: /Use tradeConfig/ });
+    await assert.rejects(() => call({ tradeConfig: defaults, limit: 100 }), { status: 400, message: /tradeConfig\.limit/ });
+    await assert.rejects(() => call({ tradeConfig: defaults, batchPlatform: "nozomi" }), {
+      status: 400, message: /tradeConfig\.batchPlatform/,
+    });
+    assert.deepEqual(writes, []);
+    await call({ walletConfig: [{ price: 10 }], batchPlatform: "nozomi" });
+    assert.deepEqual(writes[0].$set, { walletConfig: [{ price: 10 }], batchPlatform: "nozomi" });
+  });
+});
 
 describe("executeSwap numbered buy stages", () => {
   it("validates stage range, required amounts, repetition, and format exclusivity", () => {
@@ -119,6 +207,44 @@ describe("executeSwap numbered buy stages", () => {
     assert.equal(swap.length, 1);
     assert.notEqual(...signatures);
     assert.deepEqual(marked, [[wallets[0].address]]);
+  });
+
+  it("uses tradeConfig for single and batch buys without changing the first wallet's fees", async () => {
+    const tradeConfig = { limit: 200000, price: 0, fee: 0.00001, slippage: 0.5, batchPlatform: "quickNode" };
+    const first = firstWallet({ buyStages: { stage: 1, amount: 0.02 }, price: 12, slippage: 0.01 });
+    const { service, wallets, sent } = fixture([
+      { limit: 100000, price: 10, buyStages: { stage: 1, amount: 0.01, price: 20, slippage: 0.02 } },
+      { buyStages: { stage: 1, amount: 0.03 } },
+    ], { tradeConfig, slippage: 0.05, needFirstWallet: true, firstWallet: first });
+    await service.buyTokenByWallet("tid", wallets[0].address);
+    await service.buyToken("tid", "all");
+    assert.deepEqual(sent.map(([, orders]) => orders.map(({ address }) => address)), [
+      [wallets[0].address], [first.address, wallets[0].address, wallets[1].address],
+    ]);
+    assert(sent.every(([, , , options]) => options.batchPlatform === "quickNode"));
+    const verify = ({ limit, price, fee, slippage }) => assert.deepEqual({ limit, price, fee, slippage }, {
+      limit: 200000, price: 0, fee: 0.00001, slippage: 0.5,
+    });
+    [sent[0][1][0], ...sent[1][1].slice(1)].forEach(verify);
+    const [extra] = sent[1][1];
+    assert.deepEqual([extra.limit, extra.price, extra.fee, extra.slippage], [2000000, 12, 0.00002, 0.5]);
+  });
+
+  it("preserves old per-stage fees when tradeConfig is absent", async () => {
+    const { service, sent } = fixture([{ price: 10, fee: 0.00002, buyStages: { stage: 1, amount: 0.01, price: 30 } }]);
+    await service.buyToken("tid", "stage1");
+    const [, [order], , options] = sent[0];
+    assert.deepEqual([order.price, order.fee, options.batchPlatform], [30, 0.00002, "jito"]);
+  });
+
+  it("normalizes floating point noise when encoding an exact whole-lamport fee", () => {
+    const { service } = fixture([]);
+    const fee = 0.0001234;
+    assert.notEqual(fee * 1e9, 123400);
+    assert.equal(configuredFeeLamports(fee), 123400);
+    assert.doesNotThrow(() => service.validateTradeConfig({ limit: 200000, price: 0, fee }));
+    assert.throws(() => service.validateTradeConfig({ limit: 200000, price: 0, fee: 1e-10 }), /whole number of lamports/);
+    assert.throws(() => service.validateTradeConfig({ limit: 200000, price: 0, fee: Number.MIN_VALUE }), /whole number of lamports/);
   });
 
   it("splits a repeat count larger than the bundle limit without dropping orders", async () => {

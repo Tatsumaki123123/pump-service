@@ -487,9 +487,13 @@ class ExecuteSwap extends BaseController {
       const { _id, __v, lineId, ...updateData } = parseData;
       const { walletAdmin, executeSwap } = ctx.service;
       const updatesWalletConfig = Object.hasOwn(updateData, "walletConfig");
+      const updatesTradeConfig = Object.hasOwn(updateData, "tradeConfig");
+      const updatesLegacyTrade = Object.hasOwn(updateData, "slippage") || Object.hasOwn(updateData, "batchPlatform");
       const updatesFirstWallet = Object.hasOwn(updateData, "firstWallet");
       if (updatesWalletConfig) walletAdmin.getMainWalletIndex(updateData.walletConfig, 400);
       try {
+        executeSwap.validateLineTradePlacement(updateData, updatesTradeConfig);
+        if (updatesTradeConfig) executeSwap.validateTradeConfig(updateData.tradeConfig);
         if (updatesWalletConfig) executeSwap.validateWalletBuyStages(updateData.walletConfig);
         if (updatesFirstWallet) executeSwap.readFirstWalletBuyStages(updateData.firstWallet);
       } catch (error) {
@@ -498,15 +502,40 @@ class ExecuteSwap extends BaseController {
       const update = async (assertLock) => {
         const res = await ctx.model.ExecuteLine.findOne({ lineId: line }).read("primary").lean();
         if (!res) ctx.throw(404, "Line not found");
-        if (Object.hasOwn(updateData, "firstWallet")) {
+        const hasTradeConfig = res.tradeConfig !== undefined;
+        const changes = { $set: updateData };
+        try {
+          if (hasTradeConfig && updatesLegacyTrade) executeSwap.validateLineTradePlacement(updateData, true);
+          if (updatesTradeConfig || (hasTradeConfig && updatesWalletConfig)) {
+            executeSwap.validateWalletTradePlacement(updatesWalletConfig ? updateData.walletConfig : res.walletConfig);
+          }
+          if (updatesTradeConfig) {
+            if (!hasTradeConfig) {
+              // Preserve existing optional settings on first migration, unless explicitly replaced.
+              const config = updateData.tradeConfig;
+              if (!Object.hasOwn(config, "slippage")) {
+                const slippage = executeSwap.normalizeLineSlippage(res.slippage);
+                if (slippage !== undefined) config.slippage = slippage;
+              }
+              if (!Object.hasOwn(config, "batchPlatform") && res.batchPlatform?.trim()) {
+                config.batchPlatform = res.batchPlatform;
+              }
+            }
+            executeSwap.validateTradeConfig(updateData.tradeConfig);
+            changes.$unset = { slippage: 1, batchPlatform: 1 };
+          }
+        } catch (error) {
+          ctx.throw(400, error.message);
+        }
+        if (updatesFirstWallet) {
           const firstWallet = { ...(updateData.firstWallet || {}) };
           if (res.firstWallet?.privateKey && !firstWallet.privateKey) firstWallet.privateKey = res.firstWallet.privateKey;
           updateData.firstWallet = firstWallet;
         }
         if (assertLock) await assertLock();
-        await ctx.model.ExecuteLine.updateOne({ lineId: line }, { $set: updateData });
+        await ctx.model.ExecuteLine.updateOne({ lineId: line }, changes);
       };
-      if (updatesWalletConfig) {
+      if (updatesWalletConfig || updatesTradeConfig || updatesLegacyTrade) {
         try {
           await executeSwap.withBossGenerationLock(line, update, { waitMs: 0 });
         } catch (error) {
@@ -524,12 +553,12 @@ class ExecuteSwap extends BaseController {
       const data = {
         lineName: res.lineName,
         walletConfig: res.walletConfig,
+        tradeConfig: res.tradeConfig,
         firstWallet: firstWallet,
         needFirstWallet: res.needFirstWallet,
         minFollowStates: Number(res.minFollowStates || 0),
         maxBuyTax: res.maxBuyTax,
-        slippage: res.slippage,
-        batchPlatform: res.batchPlatform,
+        ...(res.tradeConfig === undefined ? { slippage: res.slippage, batchPlatform: res.batchPlatform } : {}),
         sourceWeb: res.sourceWeb,
         groupSort: res.groupSort,
         autoStep: res.autoStep,

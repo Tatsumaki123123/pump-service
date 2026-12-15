@@ -46,11 +46,16 @@ const {
 } = require("../utils/utils");
 const { getRaydiumCpmmPoolId } = require("../utils/raydium");
 const { findLatestTrade } = require("../utils/solanaRpc");
+const { configuredFeeLamports } = require("../libs/txInstructions");
 
 const MAX_BUY_STAGE = 10;
 const MAX_STAGE_BUY_TIMES = 100;
 const BUY_TYPE_ALIASES = new Map([["first", "stage1"], ["multi", "stage2"], ["second", "stage3"], ["third", "stage4"]]);
 const REMOVED_BUY_CONFIG_KEYS = ["firstBuy", "multiBuy", "secondBuy", "thirdBuy", "buyAmount"];
+const WALLET_TX_KEYS = ["limit", "price", "fee"];
+const LEGACY_LINE_TRADE_KEYS = ["slippage", "batchPlatform"];
+const LINE_TRADE_KEYS = [...WALLET_TX_KEYS, ...LEGACY_LINE_TRADE_KEYS];
+const SELL_CONFIG_KEYS = ["firstSell", "multiSell", "secondSell", "thirdSell"];
 
 function asBuyStageList(value) {
   if (Array.isArray(value)) return value;
@@ -199,13 +204,76 @@ class ExecuteSwap extends Service {
     return slippage;
   }
 
-  async getLineSlippage(line) {
-    const lineData = await this.ctx.model.ExecuteLine.findOne({
-      lineId: line,
-    })
-      .select("slippage")
-      .lean();
-    return this.normalizeLineSlippage(lineData?.slippage);
+  validateTradeConfig(config) {
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new Error("tradeConfig must be an object with limit, price and fee");
+    }
+    for (const key of Object.keys(config)) {
+      if (!LINE_TRADE_KEYS.includes(key)) throw new Error(`Unknown tradeConfig field: ${key}`);
+    }
+    const { limit, price, fee, slippage, batchPlatform } = config;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 0xffffffff) {
+      throw new Error("tradeConfig.limit must be a positive 32-bit unsigned integer (compute units)");
+    }
+    if (!Number.isSafeInteger(price) || price < 0) {
+      throw new Error("tradeConfig.price must be a non-negative safe integer (micro-lamports per compute unit)");
+    }
+    if (!Number.isFinite(fee) || fee < 0) {
+      throw new Error("tradeConfig.fee must be a non-negative SOL number");
+    }
+    const feeLamports = configuredFeeLamports(fee);
+    if (!Number.isSafeInteger(feeLamports) || feeLamports / LAMPORTS_PER_SOL !== fee) {
+      throw new Error("tradeConfig.fee must represent a safe whole number of lamports");
+    }
+    if (Object.hasOwn(config, "slippage") && (!Number.isFinite(slippage) || slippage < 0 || slippage > 1)) {
+      throw new Error("tradeConfig.slippage must be a number between 0 and 1");
+    }
+    if (Object.hasOwn(config, "batchPlatform") && (typeof batchPlatform !== "string" || !batchPlatform.trim())) {
+      throw new Error("tradeConfig.batchPlatform must be a non-empty string");
+    }
+    return { limit, price, fee, slippage, batchPlatform: batchPlatform?.trim() };
+  }
+
+  validateLineTradePlacement(update, hasTradeConfig) {
+    if (Object.hasOwn(update, "txConfig")) throw new Error("Use tradeConfig instead of txConfig");
+    this.rejectMisplacedTradeKeys(update, "line configuration",
+      hasTradeConfig ? LINE_TRADE_KEYS : WALLET_TX_KEYS);
+  }
+
+  rejectMisplacedTradeKeys(config, path, keys = WALLET_TX_KEYS) {
+    const key = config && keys.find((key) => Object.hasOwn(config, key));
+    if (key) throw new Error(`${path}.${key} is not supported with this layout; move it to tradeConfig.${key}`);
+  }
+
+  validateWalletTradePlacement(walletConfig) {
+    (walletConfig ?? []).forEach((wallet, index) => {
+      const path = `walletConfig[${index}]`;
+      this.rejectMisplacedTradeKeys(wallet, path);
+      const stages = asBuyStageList(wallet?.buyStages) ?? [];
+      stages.forEach((stage, stageIndex) => this.rejectMisplacedTradeKeys(stage,
+        Array.isArray(wallet.buyStages) ? `${path}.buyStages[${stageIndex}]` : `${path}.buyStages`));
+      for (const key of SELL_CONFIG_KEYS) {
+        this.rejectMisplacedTradeKeys(wallet?.[key], `${path}.${key}`);
+      }
+    });
+  }
+
+  resolveLineTradeConfig(lineData) {
+    if (lineData.tradeConfig === undefined) {
+      return {
+        walletTradeConfig: undefined,
+        slippage: this.normalizeLineSlippage(lineData.slippage),
+        batchPlatform: lineData.batchPlatform,
+      };
+    }
+    const { slippage, batchPlatform, ...walletTradeConfig } = this.validateTradeConfig(lineData.tradeConfig);
+    return { walletTradeConfig, slippage, batchPlatform };
+  }
+
+  async getTradeLineData(line) {
+    const lineData = await this.ctx.model.ExecuteLine.findOne({ lineId: line }).lean();
+    if (!lineData) throw new Error(`Line configuration not found: ${line}`);
+    return lineData;
   }
 
   async getNextEid() {
@@ -1029,14 +1097,12 @@ class ExecuteSwap extends Service {
     const token = tokenInfo.token;
     const line = tokenInfo.line;
     console.log(chalk.green(`\nStep 3: Buying ${token}`));
-    const lineData = await ctx.model.ExecuteLine.findOne({ lineId: line })
-      .select("batchPlatform")
-      .lean();
+    const lineData = await this.getTradeLineData(line);
     const sendOptions = {
-      batchPlatform: lineData?.batchPlatform,
+      batchPlatform: this.resolveLineTradeConfig(lineData).batchPlatform,
     };
 
-    const configWallets = await this.getWalletsWithLineFirstWallet(line, type);
+    const configWallets = await this.getWalletsWithLineFirstWallet(line, type, lineData);
     const wallets = this.expandBuyTimes(configWallets);
     if (wallets.length > 0 && token) {
       await this.batchBuyTokenByAmm(
@@ -1326,16 +1392,14 @@ class ExecuteSwap extends Service {
     if (!tokenInfo) throw new Error("Token  not checked");
     if (tokenInfo.status === "end") throw new Error("You have sell all,  Please check and start new Token");
     const { token, line, amm } = tokenInfo;
-    const lineData = await ctx.model.ExecuteLine.findOne({ lineId: line })
-      .select("batchPlatform")
-      .lean();
-    const wallets = await this.getWalletsWithConfig(line, "stage1", walletAddress);
+    const lineData = await this.getTradeLineData(line);
+    const wallets = await this.getWalletsWithConfig(line, "stage1", walletAddress, lineData);
     if (!wallets.length) {
       throw Object.assign(new Error("The active wallet must configure stage 1 in buyStages"), { status: 400 });
     }
     if (!token) throw new Error("Token not checked");
     return this.batchBuyTokenByAmm(amm, token, this.expandBuyTimes(wallets), "stage1", {
-      batchPlatform: lineData?.batchPlatform,
+      batchPlatform: this.resolveLineTradeConfig(lineData).batchPlatform,
     });
   }
 
@@ -1487,7 +1551,7 @@ class ExecuteSwap extends Service {
     return this.readWalletBuyStages(config, "firstWallet");
   }
 
-  buildBuyOrder(config, wallet, entry, lineSlippage) {
+  buildBuyOrder(config, wallet, entry, lineSlippage, walletTradeConfig) {
     const { buyStages, privateKey: walletPrivateKey, ...defaults } = config;
     const { stage, amount, buyTimes = 1, privateKey, ...overrides } = entry;
     const buyAmountArr = [amount].flat();
@@ -1498,6 +1562,7 @@ class ExecuteSwap extends Service {
       ...defaults,
       ...overrides,
       ...wallet,
+      ...walletTradeConfig,
       buyAmount: buyAmountArr[Math.floor(Math.random() * buyAmountArr.length)],
       buyAmountArr,
       ...(lineSlippage === undefined ? {} : { slippage: lineSlippage }),
@@ -1615,12 +1680,13 @@ class ExecuteSwap extends Service {
     }
   }
 
-  async getWalletsWithConfig(line, type = "all", walletAddress) {
+  async getWalletsWithConfig(line, type = "all", walletAddress, lineData) {
     const buyType = this.normalizeBuyType(type);
     const stageNumber = buyType === "all" ? null : Number(buyType.slice(5));
+    lineData ??= await this.getTradeLineData(line);
+    const walletConfigs = lineData.walletConfig ?? [];
+    const { slippage: lineSlippage, walletTradeConfig } = this.resolveLineTradeConfig(lineData);
     const wallets = await this.getWallets(line);
-    const walletConfigs = await this.getWalletConfig(line);
-    const lineSlippage = await this.getLineSlippage(line);
 
     return walletConfigs.flatMap((config, index) => {
       const wallet = wallets[index];
@@ -1628,20 +1694,14 @@ class ExecuteSwap extends Service {
       const stages = this.readWalletBuyStages(config, `walletConfig[${index}]`);
       const selected = stageNumber === null ? stages : stages.filter((entry) => entry.stage === stageNumber);
       if (selected.length && !wallet) throw new Error(`No active wallet for walletConfig[${index}]`);
-      return selected.map((entry) => this.buildBuyOrder(config, wallet, entry, lineSlippage));
+      return selected.map((entry) => this.buildBuyOrder(config, wallet, entry, lineSlippage, walletTradeConfig));
     });
   }
 
   async getWalletWithSellConfig(line, walletAddress, sellRatio = 1) {
     const normalizedSellRatio = this.normalizeSellRatio(sellRatio);
-    const lineData = await this.ctx.model.ExecuteLine.findOne({
-      lineId: line,
-    }).lean();
-    if (!lineData) {
-      throw new Error(`Line configuration not found: ${line}`);
-    }
-
-    const lineSlippage = this.normalizeLineSlippage(lineData.slippage);
+    const lineData = await this.getTradeLineData(line);
+    const { slippage: lineSlippage, walletTradeConfig } = this.resolveLineTradeConfig(lineData);
     const firstWallet = lineData.firstWallet;
     const executeData = await this.getExecuteData(line);
     if (!executeData) {
@@ -1684,6 +1744,7 @@ class ExecuteSwap extends Service {
     const { privateKey, ...config } = lineData.walletConfig?.[walletIndex] || {};
     return this.normalizeWalletRouting({
       ...config,
+      ...walletTradeConfig,
       address: walletAddress,
       publicKey: keypair.publicKey,
       keypair,
@@ -1695,17 +1756,16 @@ class ExecuteSwap extends Service {
 
   async getWalletsWithSellConfig(line, type = "all", percent = 100) {
     console.log(chalk.green("getWalletsWithSellConfig:", line, type));
+    const lineData = await this.getTradeLineData(line);
+    const walletConfigs = lineData.walletConfig ?? [];
+    const { slippage: lineSlippage, walletTradeConfig } = this.resolveLineTradeConfig(lineData);
     const wallets = await this.getWallets(line);
-    const walletConfigs = await this.getWalletConfig(line);
     if (String(type).toLowerCase() === "all") {
-      const lineData = await this.ctx.model.ExecuteLine.findOne({
-        lineId: line,
-      }).lean();
-      const lineSlippage = this.normalizeLineSlippage(lineData?.slippage);
       const newWallets = wallets.map((wallet, index) =>
         this.normalizeWalletRouting({
           ...wallet,
           ...(walletConfigs[index] || {}),
+          ...walletTradeConfig,
           ...(lineSlippage === undefined
             ? {}
             : { slippage: lineSlippage }),
@@ -1733,7 +1793,6 @@ class ExecuteSwap extends Service {
     }
 
     const stageTypes = [type];
-    const lineSlippage = await this.getLineSlippage(line);
     const data = walletConfigs.flatMap((config, index) => {
       const wallet = wallets[index];
       return stageTypes
@@ -1742,6 +1801,7 @@ class ExecuteSwap extends Service {
         .map((stage) => ({
           ...wallet,
           ...stage.config,
+          ...walletTradeConfig,
           ...(lineSlippage === undefined ? {} : { slippage: lineSlippage }),
           stageEnable: true,
         }));
@@ -1792,10 +1852,10 @@ class ExecuteSwap extends Service {
     };
   }
 
-  async getWalletsWithLineFirstWallet(line, type = "all") {
+  async getWalletsWithLineFirstWallet(line, type = "all", lineData) {
     type = this.normalizeBuyType(type);
-    const wallets = await this.getWalletsWithConfig(line, type);
-    const lineData = await this.ctx.model.ExecuteLine.findOne({ lineId: line }).lean();
+    lineData ??= await this.getTradeLineData(line);
+    const wallets = await this.getWalletsWithConfig(line, type, undefined, lineData);
     const { firstWallet, needFirstWallet } = lineData;
     if (!firstWallet || !needFirstWallet) return wallets;
 
@@ -1803,7 +1863,7 @@ class ExecuteSwap extends Service {
     const selected = type === "all" ? stages : stages.filter(({ stage }) => `stage${stage}` === type);
     if (!selected.length) return wallets;
 
-    const lineSlippage = this.normalizeLineSlippage(lineData.slippage);
+    const { slippage: lineSlippage } = this.resolveLineTradeConfig(lineData);
     const firstWalletConfig = this.buildFirstWalletConfig(firstWallet);
     const { buyStages, address, publicKey, keypair, isFirstWallet, ...defaults } = firstWalletConfig;
     const identity = { address, publicKey, keypair, isFirstWallet };

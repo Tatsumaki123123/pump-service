@@ -37,27 +37,34 @@
 
 充值金额不等于买入金额，还需要覆盖交易费、代理提示费、账户租金和后续操作。
 
-### 2.2 `limit`、`price`、`fee`
+### 2.2 线路级 `tradeConfig`
 
-| 字段 | 值 | 作用 |
-| --- | ---: | --- |
-| `limit` | `200000` | 非 DFlow/Jupiter/OKX 路由时，通常作为 Compute Unit Limit |
-| `price` | `0` | 非 DFlow 路由时通常作为 Compute Unit Price；DFlow 请求也会收到该值 |
-| `fee` | `0.00001` SOL | 多钱包交易中的附加费用/提示费，具体由实际 AMM service 分支决定 |
-
-由于两个钱包都设置了 `isDflow=true`，支持 DFlow 的 AMM 会优先使用 DFlow 返回的交易指令，不能仅凭 `limit`、`price`、`fee` 判断最终链上费用。
-
-### 2.3 线路级 `slippage`
-
-可以在 `ExecuteLine` 顶层配置统一滑点。例如：
+交易配置放在 `ExecuteLine` 顶层，与 `walletConfig` 同级：
 
 ```json
 {
-  "slippage": 0.2
+  "tradeConfig": {
+    "limit": 200000,
+    "price": 0,
+    "fee": 0.00001,
+    "slippage": 0.2
+  }
 }
 ```
 
-`slippage` 使用小数比例，`0.2` 表示 20%。配置后会覆盖 `walletConfig`、买卖阶段和 `firstWallet` 中的滑点，并应用到 DFlow、Jupiter、OKX、Raydium、Pump AMM 和 Pump.fun 交易。未配置时字段保持缺省，各交易服务继续使用自己的默认值。允许范围是 `0` 到 `1`。
+| 字段 | 作用 |
+| --- | --- |
+| `limit` | 必填，计算单元上限，正整数 |
+| `price` | 必填，每个计算单元的优先费单价，单位为微 lamports；`0` 是有效值 |
+| `fee` | 必填，部分路由使用的小费，单位 SOL；不是固定手续费 |
+| `slippage` | 可选，线路统一滑点，`0–1` 的小数比例；`0.2` 是 20% |
+| `batchPlatform` | 可选，买入发送平台配置，例如 `"quickNode"`；沿用现有发送规则 |
+
+由于钱包启用了 DFlow，支持 DFlow 的 AMM 会优先使用其返回的交易指令，不能仅凭这组配置判断最终链上费用。DFlow 只有在 `price > 0` 时才会传入指定的计算单元单价。
+
+### 2.3 滑点与首钱包
+
+线路滑点会覆盖钱包、买卖阶段和 `firstWallet` 中的滑点。未配置时沿用原有钱包设置或交易路由默认值。`firstWallet` 的计算单元与小费仍独立；迁移步骤见[执行流程](./execute-workflow.md#31-线路配置是起点)。
 
 ### 2.4 DFlow 滑点单位与保护
 

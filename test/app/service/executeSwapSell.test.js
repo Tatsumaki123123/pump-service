@@ -61,6 +61,38 @@ describe("executeSwap single-wallet sell", () => {
     assert.equal(Object.hasOwn(wallet, "privateKey"), false);
   });
 
+  it("uses the new line settings for single, staged, and full batch sells", async () => {
+    const keypair = Keypair.generate();
+    const address = keypair.publicKey.toBase58();
+    const first = Keypair.generate();
+    const service = Object.create(ExecuteSwap.prototype);
+    const trade = { limit: 200000, price: 0, fee: 0.00001, slippage: 0 };
+    const line = {
+      slippage: 0.1, tradeConfig: trade, needFirstWallet: true,
+      firstWallet: { address: first.publicKey.toBase58(), privateKey: bs58.encode(first.secretKey), fee: 0.00002 },
+      walletConfig: [{ limit: 300000, price: 10, firstSell: { enable: true, sellRatio: 0.25, price: 99, slippage: 0.2 } }],
+    };
+    service.ctx = createLineContext(line, [
+      { address, wid: 1, eid: 7, isActive: true, privateKey: bs58.encode(keypair.secretKey) },
+    ]);
+    service.getWallets = async () => [{ address, keypair, publicKey: keypair.publicKey }];
+    const single = await service.getWalletWithSellConfig(1, address);
+    const [staged] = await service.getWalletsWithSellConfig(1, "first");
+    const [firstSell, all] = await service.getWalletsWithSellConfig(1, "all");
+    for (const { limit, price, fee, slippage } of [single, staged, all]) {
+      assert.deepEqual({ limit, price, fee, slippage }, trade);
+    }
+    assert.equal(single.sellRatio, 1);
+    assert.equal(staged.sellRatio, 0.25);
+    assert.equal(all.sellRatio, 1);
+    const firstSingle = await service.getWalletWithSellConfig(1, first.publicKey.toBase58());
+    for (const wallet of [firstSell, firstSingle]) {
+      assert.equal(wallet.slippage, 0);
+      assert.equal(wallet.fee, 0.00002);
+      assert.equal(wallet.limit, 2000000);
+    }
+  });
+
   it("uses default settings when the target has no positional settings", async () => {
     const keypair = Keypair.generate();
     const address = keypair.publicKey.toBase58();

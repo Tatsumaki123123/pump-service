@@ -7,6 +7,8 @@ module.exports = (app) => {
     lineName: { type: String },
     // Positional wallet settings; token sweeps require exactly one mainWallet: true.
     walletConfig: { type: Array },
+    // Line-level trade settings. Top-level slippage and batchPlatform are legacy fallbacks.
+    tradeConfig: { type: Object },
     withdrawAddress: { type: String },
     groupId: { type: Number },
     groupSort: { type: Object },

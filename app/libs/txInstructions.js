@@ -12,6 +12,7 @@
 
 const {
   ComputeBudgetProgram,
+  LAMPORTS_PER_SOL,
   TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
@@ -21,6 +22,14 @@ const {
 const ATA_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const VOTE_PROGRAM_ID = "Vote111111111111111111111111111111111111111";
 const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+function configuredFeeLamports(fee) {
+  const sol = Number(fee);
+  const lamports = sol * LAMPORTS_PER_SOL;
+  const rounded = Math.round(lamports);
+  // Fix floating-point noise without rounding fees that genuinely contain a fraction of a lamport.
+  return Number.isSafeInteger(rounded) && rounded / LAMPORTS_PER_SOL === sol ? rounded : lamports;
+}
 
 function appendBuyOrderMemo(instructions, buyOrderId) {
   if (!buyOrderId) return instructions;
@@ -274,4 +283,5 @@ module.exports = {
   compileWithSizeFallback,
   findVoteAccounts,
   appendBuyOrderMemo,
+  configuredFeeLamports,
 };

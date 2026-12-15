@@ -23,7 +23,7 @@ const {
 } = require("../constants");
 const { getRaydiumLaunchSwapInstructions } = require("../utils/raydium");
 const { getSPLBalanceAmount, sendV0Transaction } = require("../utils/solana");
-const { appendBuyOrderMemo } = require("../libs/txInstructions");
+const { appendBuyOrderMemo, configuredFeeLamports } = require("../libs/txInstructions");
 const { createTroProxyInstruction } = require("../libs/trogan");
 const OKXSwapSDK = require("../libs/okxRouterV2");
 const JupSDK = require("../libs/jup");
@@ -169,7 +169,7 @@ class RaydiumLaunch extends Service {
             const jitoTipIx = SystemProgram.transfer({
               fromPubkey: user,
               toPubkey: jipAcc,
-              lamports: isNozomi ? tipAmount : fee * LAMPORTS_PER_SOL,
+              lamports: isNozomi ? tipAmount : configuredFeeLamports(fee),
             });
             volumeIxs.push(jitoTipIx);
           }
@@ -321,7 +321,7 @@ class RaydiumLaunch extends Service {
             const jitoTipIx = SystemProgram.transfer({
               fromPubkey: keypair.publicKey,
               toPubkey: jipAcc,
-              lamports: fee * LAMPORTS_PER_SOL,
+              lamports: configuredFeeLamports(fee),
             });
             volumeIxs.push(jitoTipIx);
           }

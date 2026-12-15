@@ -63,14 +63,32 @@ ExecuteWallet          ExecuteToken
 线路数据保存在 `ExecuteLine`。其中最重要的是：
 
 - `walletConfig`：与按 `wid`、`_id` 排序的活动执行钱包按下标对应。`transferAmount` 用于补款；买入只使用 `buyStages`。
-- `slippage`：可选的线路级滑点，小数比例（例如 `0.2` 表示 20%），配置后覆盖钱包、阶段和 `firstWallet` 的滑点；未配置时使用各交易服务默认值。
-- `firstWallet` / `needFirstWallet`：可选的额外首个钱包。`position` 决定放在主钱包之前还是之后，`type` 决定它参与哪个买入阶段。
+- `tradeConfig`：线路顶层交易配置。`limit`、`price`、`fee` 统一给普通执行钱包使用；`slippage`、`batchPlatform` 可选。
+- `firstWallet` / `needFirstWallet`：可选的额外首个钱包。`position` 决定放在普通执行钱包之前还是之后，`buyStages` 决定它参与的买入阶段。它仍使用自己的 `limit`、`price`、`fee` 配置和默认值，但会应用线路滑点。
 - `sourceWeb` 和 `groupSort`：决定代币列表从 Debot 还是 Ave 获取，以及筛选条件。
 - `minFollowStates`：`checkToken` 时的最小关注地址数门槛。
 - `lineBots`：检查某代币在线路机器人钱包中的持仓。
 - `withdrawAddress`：`withdraw(line, amount)` 的提现目标。
 
 线路可以通过 `POST /v1/execute/updateLineData` 更新。带 `data` 时，控制器把字符串 JSON 合并到原线路；不带 `data` 时返回脱敏后的线路配置（会去掉 `firstWallet.privateKey`）。
+
+`tradeConfig` 与 `walletConfig` 同级，例如：
+
+```json
+{
+  "tradeConfig": { "limit": 200000, "price": 0, "fee": 0.00001, "slippage": 0.5, "batchPlatform": "quickNode" },
+  "walletConfig": [
+    { "mainWallet": true, "transferAmount": 2, "buyStages": { "stage": 1, "amount": 0.01 } },
+    { "transferAmount": 0.2, "buyStages": { "stage": 1, "amount": 0.01 } }
+  ]
+}
+```
+
+- `limit`（计算单元上限）、`price`（每计算单元微 lamports）和 `fee`（SOL，需对应整 lamport）必填。显式 `price: 0` 会保留；具体路由是否使用这些字段仍由原交易逻辑决定。
+- `slippage` 是 `0–1` 的小数比例，`0.5` 即 **50%**。配置后同时覆盖普通钱包、买卖阶段和 `firstWallet` 的滑点；省略则保留钱包自己的设置或路由默认值。
+- `batchPlatform` 保持原买入发送逻辑：`nozomi` 显式走 Nozomi，其余值沿用环境的 `BUNDLE_PROVIDER`（缺省为 QuickNode）；不改变卖出发送路由。
+- 迁移时先核对各钱包、阶段的旧费用是否一致，然后从完整 `walletConfig` 数组移除旧 `limit`、`price`、`fee`，保持钱包原有顺序及其他字段，把新 `tradeConfig` 和清理后的 `walletConfig` 放进同一次 `data` 提交。存量线路未迁移前仍按旧配置运行；不同钱包使用不同费用时，不会自动选择其中一组。
+- 旧顶层 `slippage`、`batchPlatform` 在首次迁移且未填写对应新字段时会自动带入，迁移后不再存于顶层。更新 `tradeConfig` 会替换整个对象，不是逐键合并；后续更新请同时提交要保留的可选字段。只改交易配置且钱包里已经没有旧字段时，无需再传 `walletConfig`。
 
 ### 3.2 启动或切换 `ExecuteData`
 

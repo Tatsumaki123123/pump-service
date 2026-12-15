@@ -28,6 +28,7 @@ const {
   compileWithSizeFallback: compileTxWithSizeFallback,
   findVoteAccounts,
   appendBuyOrderMemo,
+  configuredFeeLamports,
 } = require("../libs/txInstructions");
 const {
   createAxiomPumpfunBuyInstructions,
@@ -910,7 +911,7 @@ class PumpFun extends Service {
         // 记下 tip 指令的引用，交易超限时可能要把它拆到单独一笔
         let bundleTipIx = null;
         if (shouldIncludePadreBundleTip && !isNozomi && i === 0) {
-          const configuredTipLamports = Number(fee) * LAMPORTS_PER_SOL;
+          const configuredTipLamports = configuredFeeLamports(fee);
           bundleTipIx = SystemProgram.transfer({
             fromPubkey: user,
             toPubkey: jipAcc,
@@ -1150,7 +1151,7 @@ class PumpFun extends Service {
           const jitoTipIx = SystemProgram.transfer({
             fromPubkey: keypair.publicKey,
             toPubkey: jipAcc,
-            lamports: fee * LAMPORTS_PER_SOL,
+            lamports: configuredFeeLamports(fee),
           });
           if (jupRoute.useJup) {
             // 非 WSOL 池子用 Jupiter 卖出，结算币种仍回到 SOL

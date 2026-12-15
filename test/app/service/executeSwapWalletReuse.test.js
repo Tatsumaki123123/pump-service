@@ -747,7 +747,7 @@ describe("executeSwap main wallet reuse", () => {
       service.ctx = {
         model: {
           ExecuteToken: { findOne: async () => ({ token: "token-mint", line: 1, amm: "pump" }) },
-          ExecuteLine: { findOne: () => ({ select: () => ({ lean: async () => ({ batchPlatform: "jito" }) }) }) },
+          ExecuteLine: { findOne: () => ({ lean: async () => ({ batchPlatform: "jito" }) }) },
         },
         service: { pumpfun: { batchBuyToken: async () => { if (fail) throw new Error("send failed"); } } },
       };
