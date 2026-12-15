@@ -15,6 +15,8 @@
 const fs = require("fs");
 const fsp = require("fs/promises");
 const path = require("path");
+const { randomUUID } = require("node:crypto");
+const { pipeline } = require("node:stream/promises");
 const axios = require("axios");
 
 const PARQUET_MAGIC = "PAR1";
@@ -53,10 +55,42 @@ class RateLimiter {
 
 function isParquet(buf) {
   if (!buf || buf.length < 12) return false;
-  return (
-    buf.toString("latin1", 0, 4) === PARQUET_MAGIC &&
-    buf.toString("latin1", buf.length - 4, buf.length) === PARQUET_MAGIC
-  );
+  return isParquetMagic(buf);
+}
+
+async function parquetFileSize(file) {
+  const handle = await fsp.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    if (size < 12) return 0;
+    const magic = Buffer.alloc(8);
+    const head = await handle.read(magic, 0, 4, 0);
+    const tail = await handle.read(magic, 4, 4, size - 4);
+    return head.bytesRead === 4 && tail.bytesRead === 4 && isParquetMagic(magic) ? size : 0;
+  } finally {
+    await handle.close();
+  }
+}
+
+function isParquetMagic(buf) {
+  return buf.toString("latin1", 0, 4) === PARQUET_MAGIC &&
+    buf.toString("latin1", buf.length - 4, buf.length) === PARQUET_MAGIC;
+}
+
+async function readErrorBody(stream) {
+  const chunks = [];
+  let remaining = 4096;
+  try {
+    for await (const chunk of stream) {
+      const part = chunk.subarray(0, remaining);
+      chunks.push(part);
+      remaining -= part.length;
+      if (!remaining) break;
+    }
+  } catch (error) {
+    // HTTP 状态仍可用于识别授权、额度和限流错误。
+  }
+  return Buffer.concat(chunks);
 }
 
 class PfdStore {
@@ -97,42 +131,43 @@ class PfdStore {
       }
     });
 
-    const raw = Boolean(options.raw);
-    const res = await this.limiter.run(() => {
+    const streamed = typeof options.consumeStream === "function";
+    return this.limiter.run(async () => {
       this.stats.requests += 1;
-      return axios.get(url.toString(), {
+      const res = await axios.get(url.toString(), {
         headers: { "X-API-Key": this.apiKey },
-        responseType: raw ? "arraybuffer" : "json",
+        responseType: streamed ? "stream" : "json",
         timeout: this.timeout,
         validateStatus: () => true,
         proxy: false,
       });
+      try {
+        if (res.status === 200) {
+          return streamed ? await options.consumeStream(res.data) : res.data;
+        }
+        const body = streamed ? await readErrorBody(res.data) : res.data;
+        throw this._requestError(res.status, body);
+      } finally {
+        if (streamed) res.data.destroy();
+      }
     });
+  }
 
-    if (res.status === 200) {
-      return res.data;
+  _requestError(status, body) {
+    const detail = this._errorDetail(body);
+    if (status === 401 || status === 403) {
+      return new PfdError("PFD_UNAUTHORIZED", `pumpfundata rejected the api key (HTTP ${status}${detail})`);
     }
-
-    const detail = this._errorDetail(res.data);
-    if (res.status === 401 || res.status === 403) {
-      throw new PfdError(
-        "PFD_UNAUTHORIZED",
-        `pumpfundata rejected the api key (HTTP ${res.status}${detail})`,
-      );
-    }
-    if (res.status === 402) {
-      throw new PfdError(
+    if (status === 402) {
+      return new PfdError(
         "PFD_NO_CREDITS",
         `pumpfundata credits exhausted (HTTP 402${detail}); top up at https://pumpfundata.com/account`,
       );
     }
-    if (res.status === 429) {
-      throw new PfdError("PFD_RATE_LIMITED", "pumpfundata rate limit hit (HTTP 429)");
+    if (status === 429) {
+      return new PfdError("PFD_RATE_LIMITED", "pumpfundata rate limit hit (HTTP 429)");
     }
-    throw new PfdError(
-      "PFD_HTTP_" + res.status,
-      `pumpfundata request failed (HTTP ${res.status}${detail})`,
-    );
+    return new PfdError("PFD_HTTP_" + status, `pumpfundata request failed (HTTP ${status}${detail})`);
   }
 
   _errorDetail(body) {
@@ -214,82 +249,89 @@ class PfdStore {
     }
   }
 
-  /**
-   * 取某个小时的文件内容，优先命中磁盘缓存。
-   * @param {boolean} options.force 强制重新下载（会再扣 1 credit）
-   */
-  async getHour(exchange, date, hour, options = {}) {
-    const file = this.hourPath(exchange, date, hour);
-
-    const useCache = options.cache !== false;
-    const inflightKey = useCache ? file : `${file}:transient`;
-    if (!options.force && useCache && this.hasHour(exchange, date, hour)) {
-      try {
-        const buf = await this.readHour(exchange, date, hour);
-        this.stats.cacheHits += 1;
-        return buf;
-      } catch (error) {
-        if (error && error.code === "PFD_BAD_CACHE") {
-          // 缓存文件损坏（例如上次写入中断），删掉后重新下载
-          await fsp.unlink(file).catch(() => undefined);
-        } else {
-          throw error;
-        }
-      }
+  async _downloadHour(exchange, date, hour, file, force) {
+    if (!force && Date.now() - this._noCreditsAt < 5 * 60 * 1000) {
+      throw new PfdError(
+        "PFD_NO_CREDITS",
+        "pumpfundata credits exhausted recently; skipping download for 5 minutes",
+      );
     }
-
-    const inflight = this._inflight.get(inflightKey);
-    if (inflight) {
-      return inflight;
-    }
-
-    const task = (async () => {
-      if (!options.force && Date.now() - this._noCreditsAt < 5 * 60 * 1000) {
-        throw new PfdError(
-          "PFD_NO_CREDITS",
-          "pumpfundata credits exhausted recently; skipping download for 5 minutes",
-        );
-      }
-
-      let buf;
-      try {
-        buf = await this.request(
-          "/download",
-          { exchange, date, hour: String(hour) },
-          { raw: true },
-        );
-      } catch (error) {
-        if (error && error.code === "PFD_NO_CREDITS") {
-          this._noCreditsAt = Date.now();
-        }
-        throw error;
-      }
-
-      if (!isParquet(buf)) {
-        throw new PfdError(
-          "PFD_BAD_FILE",
-          `pumpfundata returned a non-parquet payload for ${exchange} ${date} ${hour}`,
-        );
-      }
-
-      this.stats.downloads += 1;
-      this.stats.bytes += buf.length;
-      if (!useCache) return buf;
-
-      await fsp.mkdir(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.${Date.now()}.part`;
-      await fsp.writeFile(tmp, buf);
-      await fsp.rename(tmp, file);
-
-      return buf;
-    })();
-
-    this._inflight.set(inflightKey, task);
     try {
-      return await task;
-    } finally {
-      this._inflight.delete(inflightKey);
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await this.request("/download", { exchange, date, hour: String(hour) }, {
+        consumeStream: (stream) => pipeline(stream, fs.createWriteStream(file, { flags: "wx" })),
+      });
+      const size = await parquetFileSize(file);
+      if (!size) {
+        throw new PfdError("PFD_BAD_FILE", `pumpfundata returned a non-parquet payload for ${exchange} ${date} ${hour}`);
+      }
+      this.stats.downloads += 1;
+      this.stats.bytes += size;
+    } catch (error) {
+      if (error.code === "PFD_NO_CREDITS") this._noCreditsAt = Date.now();
+      throw error;
     }
+  }
+
+  async _cachedHour(exchange, date, hour, file, options) {
+    const inflight = this._inflight.get(file);
+    if (inflight) return inflight;
+    const task = (async () => {
+      if (!options.force) {
+        const size = await parquetFileSize(file).catch((error) => {
+          if (error.code === "ENOENT") return 0;
+          throw error;
+        });
+        if (size) {
+          this.stats.cacheHits += 1;
+          return;
+        }
+      }
+      const tmp = `${file}.${randomUUID()}.part`;
+      try {
+        await this._downloadHour(exchange, date, hour, tmp, options.force);
+        // 校验完成后才发布缓存；下载失败不会覆盖已有文件。
+        await fsp.rename(tmp, file);
+      } finally {
+        await fsp.unlink(tmp).catch(() => undefined);
+      }
+    })();
+    this._inflight.set(file, task);
+    try {
+      await task;
+    } finally {
+      this._inflight.delete(file);
+    }
+  }
+
+  async withHourFile(exchange, date, hour, options, consume) {
+    const file = this.hourPath(exchange, date, hour);
+    if (options.cacheOnly) {
+      const size = await parquetFileSize(file).catch((error) => {
+        if (error.code === "ENOENT") return 0;
+        throw error;
+      });
+      if (!size) return null;
+      this.stats.cacheHits += 1;
+      return consume(file);
+    }
+    if (options.cache !== false) {
+      await this._cachedHour(exchange, date, hour, file, options);
+      return consume(file);
+    }
+    // 当前小时不完整：仅在处理期间临时落盘，不污染正式小时缓存。
+    const tmp = `${file}.${randomUUID()}.part`;
+    try {
+      await this._downloadHour(exchange, date, hour, tmp, options.force);
+      return await consume(tmp);
+    } finally {
+      await fsp.unlink(tmp).catch(() => undefined);
+    }
+  }
+
+  // 保留诊断脚本的 Buffer 接口。采集使用 withHourFile，避免整文件驻留。
+  async getHour(exchange, date, hour, options = {}) {
+    return this.withHourFile(exchange, date, hour, options, (file) => fsp.readFile(file));
   }
   /**
    * 全量扫描并清理磁盘缓存。

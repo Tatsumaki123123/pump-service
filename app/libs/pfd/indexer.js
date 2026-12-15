@@ -71,7 +71,10 @@ class HourAggregator {
   constructor(exchange, options = {}) {
     this.exchange = exchange;
     this.map = new Map();
-    // 每笔 swap 的回调，用来维护「最近两小时」的逐笔缓冲
+    // 重建成交尾窗只保留定价状态，不建 token 索引。
+    this.tailOnly = options.tailOnly === true;
+    this.swapSince = options.swapSince ?? -Infinity;
+    this.walletSince = options.walletSince ?? -Infinity;
     this.onSwap = typeof options.onSwap === "function" ? options.onSwap : null;
   }
 
@@ -104,8 +107,18 @@ class HourAggregator {
       const mint = row.token_mint;
       if (!mint) continue;
       const eventType = row.event_type;
+      if (this.tailOnly && eventType !== "swap" && eventType !== "liquidity") continue;
       const ts = Math.round(toNum(row.timestamp) * 1000);
-      const item = this._entry(mint);
+      let item;
+      if (this.tailOnly) {
+        item = this.map.get(mint);
+        if (!item) {
+          item = { priceQuote: 0, quoteKind: "sol" };
+          this.map.set(mint, item);
+        }
+      } else {
+        item = this._entry(mint);
+      }
 
       if (eventType === "create") {
         item.createAt = item.createAt || ts;
@@ -156,9 +169,11 @@ class HourAggregator {
       }
 
       if (eventType === "swap") {
-        item.trades += 1;
-        if (ts > item.lastAt) item.lastAt = ts;
-        if (this.onSwap && item.priceQuote > 0) {
+        if (!this.tailOnly) {
+          item.trades += 1;
+          if (ts > item.lastAt) item.lastAt = ts;
+        }
+        if (this.onSwap && ts >= this.swapSince && item.priceQuote > 0) {
           this.onSwap({
             m: mint,
             t: ts,
@@ -166,7 +181,7 @@ class HourAggregator {
             q: toNum(row.lamports_amount) / quote.divisor,
             p: item.priceQuote,
             f: toNum(row.fee_lamports) / quote.divisor,
-            w: row.user_wallet || "",
+            w: ts >= this.walletSince ? row.user_wallet || "" : "",
             k: item.quoteKind,
           });
         }
@@ -175,13 +190,17 @@ class HourAggregator {
   }
 
   finalize() {
-    const list = [];
-    for (const item of this.map.values()) {
+    return [...this.aggregates()];
+  }
+
+  *aggregates({ drain = false } = {}) {
+    for (const [mint, item] of this.map) {
+      if (drain) this.map.delete(mint);
       if (!item.lastAt && !item.createAt) continue;
       const supply = item.supply > 0 ? item.supply / 10 ** TOKEN_DECIMALS : DEFAULT_SUPPLY;
       const priceable = item.quoteKind === "sol" || item.quoteKind === "usd";
       const mcapQuote = priceable && item.priceQuote > 0 ? item.priceQuote * supply : 0;
-      list.push({
+      yield {
         exchange: this.exchange,
         token: item.token,
         symbol: item.symbol,
@@ -197,9 +216,8 @@ class HourAggregator {
         quoteKind: item.quoteKind,
         mcapQuote,
         trades: item.trades,
-      });
+      };
     }
-    return list;
   }
 }
 

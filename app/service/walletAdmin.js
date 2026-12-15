@@ -250,20 +250,37 @@ class WalletAdmin extends Service {
     return mainIndex;
   }
 
-  async sweepToken(line, token) {
+  async sweepToken(line, token, { sourceWalletAddresses, targetWalletAddress } = {}) {
     const { ctx } = this;
     const lineId = typeof line === "string" && /^\d+$/.test(line) ? Number(line) : line;
     if (!Number.isSafeInteger(lineId) || lineId < 1) ctx.throw(400, "line must be a positive integer");
     let mint;
+    let selection;
     try {
       mint = new PublicKey(normalizeAddress(token, "token"));
+      if (sourceWalletAddresses !== undefined || targetWalletAddress !== undefined) {
+        if (!Array.isArray(sourceWalletAddresses) || sourceWalletAddresses.length === 0) {
+          throw new Error("sourceWalletAddresses must be a non-empty array");
+        }
+        const target = normalizeAddress(targetWalletAddress, "targetWalletAddress");
+        const sources = Array.from(sourceWalletAddresses, (address, index) =>
+          normalizeAddress(address, `sourceWalletAddresses[${index}]`),
+        );
+        if (new Set(sources).size !== sources.length) {
+          throw new Error("sourceWalletAddresses must not contain duplicate addresses");
+        }
+        if (sources.includes(target)) {
+          throw new Error("sourceWalletAddresses must not contain targetWalletAddress");
+        }
+        selection = { sources, target };
+      }
     } catch (error) {
       ctx.throw(400, error.message);
     }
 
     try {
       return await ctx.service.executeSwap.withBossFundsLock(lineId, (assertLock) =>
-        this.sweepTokenUnderLock(lineId, mint, assertLock), { waitMs: 0 },
+        this.sweepTokenUnderLock(lineId, mint, assertLock, { selection }), { waitMs: 0 },
       );
     } catch (error) {
       if (error.code === "LINE_OPERATION_LOCKED") ctx.throw(409, "A wallet operation is already running for this line");
@@ -271,30 +288,52 @@ class WalletAdmin extends Service {
     }
   }
 
-  async sweepTokenUnderLock(line, mint, assertLock, rpc = connection) {
+  async sweepTokenUnderLock(line, mint, assertLock, { rpc = connection, selection } = {}) {
     const { ctx } = this;
     const { ExecuteLine, ExecuteWallet } = ctx.model;
-    const lineData = await ExecuteLine.findOne({ lineId: line }).select("walletConfig").read("primary").lean();
+    const lineData = await ExecuteLine.findOne({ lineId: line })
+      .select(selection ? "_id" : "walletConfig").read("primary").lean();
     if (!lineData) ctx.throw(404, "Line not found");
-    const config = lineData.walletConfig ?? [];
-    const mainIndex = this.getMainWalletIndex(config);
-    if (mainIndex < 0) ctx.throw(409, "walletConfig requires exactly one mainWallet: true");
+    let mainIndex;
+    if (!selection) {
+      mainIndex = this.getMainWalletIndex(lineData.walletConfig ?? []);
+      if (mainIndex < 0) ctx.throw(409, "walletConfig requires exactly one mainWallet: true");
+    }
 
     const batch = await ctx.service.executeSwap.getExecuteData(line);
     if (!batch?.walletsExist) ctx.throw(409, "No initialized active wallet batch for this line");
-    const wallets = await ExecuteWallet.find({ eid: batch.eid })
+    const filter = { eid: batch.eid };
+    if (selection) filter.address = { $in: [...selection.sources, selection.target] };
+    const wallets = await ExecuteWallet.find(filter)
       .select("address wid isActive +privateKey").sort({ wid: 1, _id: 1 }).read("primary").lean();
-    // Use the same ordering as line wallet settings, without letting inactive wallets shift the recipient.
-    const activeWallets = wallets.filter((wallet) => wallet.isActive === true);
-    if (activeWallets.length !== config.length) {
-      ctx.throw(409, "Active wallet count does not match walletConfig");
+    let targetWallet;
+    let sourceWallets;
+    if (selection) {
+      const byAddress = new Map(wallets.map((wallet) => [wallet.address, wallet]));
+      targetWallet = byAddress.get(selection.target);
+      if (targetWallet?.isActive !== true) {
+        ctx.throw(409, "targetWalletAddress must be an active execution wallet in the current batch");
+      }
+      sourceWallets = selection.sources.map((address) => {
+        const wallet = byAddress.get(address);
+        if (!wallet) ctx.throw(409, `Source wallet ${address} is not in the current batch`);
+        return wallet;
+      });
+    } else {
+      // Inactive wallets must not shift the walletConfig positions in a full sweep.
+      const activeWallets = wallets.filter((wallet) => wallet.isActive === true);
+      if (activeWallets.length !== (lineData.walletConfig ?? []).length) {
+        ctx.throw(409, "Active wallet count does not match walletConfig");
+      }
+      targetWallet = activeWallets[mainIndex];
+      sourceWallets = wallets.filter((wallet) => wallet.address !== targetWallet.address);
     }
-    const mainWallet = activeWallets[mainIndex];
     let recipient;
     try {
-      recipient = openWalletKeypair("wallet", mainWallet.address, mainWallet.privateKey).publicKey;
+      recipient = openWalletKeypair("wallet", targetWallet.address, targetWallet.privateKey).publicKey;
     } catch {
-      ctx.throw(409, "Main wallet key is missing, invalid, or does not match its address");
+      const label = selection ? "Target wallet" : "Main wallet";
+      ctx.throw(409, `${label} key is missing, invalid, or does not match its address`);
     }
 
     let mintAccount;
@@ -320,8 +359,7 @@ class WalletAdmin extends Service {
     }
     const destination = getAssociatedTokenAddressSync(mint, recipient, false, programId);
     const list = [];
-    for (const wallet of wallets) {
-      if (wallet.address === mainWallet.address) continue;
+    for (const wallet of sourceWallets) {
       list.push(await this.sweepTokenWallet(wallet, {
         rpc, mint, recipient, destination, programId, decimals: mintData.decimals, assertLock,
       }));
@@ -337,7 +375,7 @@ class WalletAdmin extends Service {
       line,
       eid: String(batch.eid),
       token: mint.toBase58(),
-      mainWallet: mainWallet.address,
+      ...(selection ? { targetWalletAddress: recipient.toBase58() } : { mainWallet: recipient.toBase58() }),
       destinationTokenAccount: destination.toBase58(),
       decimals: mintData.decimals,
       total: list.length,

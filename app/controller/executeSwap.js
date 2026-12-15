@@ -163,9 +163,14 @@ class ExecuteSwap extends BaseController {
   }
   async sweepToken() {
     const { ctx } = this;
-    const { line, token } = ctx.request.body ?? {};
     ctx.set("Cache-Control", "no-store");
-    this.success(await ctx.service.walletAdmin.sweepToken(line, token));
+    const body = ctx.request.body ?? {};
+    const fields = ["line", "token", "sourceWalletAddresses", "targetWalletAddress"];
+    if (typeof body !== "object" || Array.isArray(body) || Object.keys(body).some((key) => !fields.includes(key))) {
+      ctx.throw(400, "Use only line, token, sourceWalletAddresses and targetWalletAddress");
+    }
+    const { line, token, sourceWalletAddresses, targetWalletAddress } = body;
+    this.success(await ctx.service.walletAdmin.sweepToken(line, token, { sourceWalletAddresses, targetWalletAddress }));
   }
 
   async getWallets() {

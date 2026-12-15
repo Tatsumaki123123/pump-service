@@ -46,6 +46,7 @@ function fixture(programId = TOKEN_PROGRAM_ID) {
     decimals: 6, isInitialized: true, freezeAuthorityOption: 0, freezeAuthority: PublicKey.default }, mintBuffer);
   const config = { walletConfig: [{}, { mainWallet: true }, {}] };
   const batch = { eid: 17n, walletsExist: true };
+  const walletQueries = [];
   const ownerReads = [];
   const transactions = [];
   const sources = new Map();
@@ -83,15 +84,33 @@ function fixture(programId = TOKEN_PROGRAM_ID) {
     model: {
       ExecuteLine: { findOne(filter) {
         assert.deepEqual(filter, { lineId: 1 });
-        return query(config, "walletConfig");
+        return {
+          select(fields) {
+            assert(["_id", "walletConfig"].includes(fields));
+            return query(fields === "_id" ? { _id: "line-1" } : config);
+          },
+        };
       } },
       ExecuteWallet: { find(filter) {
-        assert.deepEqual(filter, { eid: 17n });
-        return query([inactive, active, main, empty], "address wid isActive +privateKey", { wid: 1, _id: 1 });
+        assert.equal(filter.eid, 17n);
+        walletQueries.push(filter);
+        const all = [inactive, active, main, empty];
+        const selected = filter.address ? all.filter(({ address }) => filter.address.$in.includes(address)) : all;
+        return query(selected, "address wid isActive +privateKey", { wid: 1, _id: 1 });
       } },
     },
-    service: { executeSwap: { async getExecuteData(line) { assert.equal(line, 1); return batch; } } },
+    service: { executeSwap: {
+      async getExecuteData(line) { assert.equal(line, 1); return batch; },
+      async withBossFundsLock(line, action, options) {
+        assert.equal(line, 1);
+        assert.deepEqual(options, { waitMs: 0 });
+        return action(async () => { locked = true; });
+      },
+    } },
   };
+  const sweepUnderLock = service.sweepTokenUnderLock.bind(service);
+  service.sweepTokenUnderLock = (line, token, assertLock, options) =>
+    sweepUnderLock(line, token, assertLock, { ...options, rpc });
   function source(w, amount, state = AccountState.Initialized) {
     const pubkey = Keypair.generate().publicKey;
     const data = Buffer.alloc(AccountLayout.span);
@@ -101,8 +120,8 @@ function fixture(programId = TOKEN_PROGRAM_ID) {
     sources.set(w.address, [...(sources.get(w.address) ?? []), { pubkey, account: { owner: programId, data } }]);
     return pubkey;
   }
-  return { service, config, batch, rpc, mint, active, inactive, main, empty, ownerReads, transactions, source,
-    run: () => service.sweepTokenUnderLock(1, mint, async () => { locked = true; }, rpc) };
+  return { service, config, batch, rpc, mint, active, inactive, main, empty, walletQueries, ownerReads, transactions, source,
+    run: (options) => service.sweepToken(1, mint.toBase58(), options) };
 }
 
 function controllerWith(ctx, service) {
@@ -148,6 +167,68 @@ describe("wallet token sweep", () => {
       });
     });
   }
+
+  it("sweeps only selected sources to an active non-main target without consulting walletConfig", async () => {
+    const f = fixture(TOKEN_2022_PROGRAM_ID);
+    f.config.walletConfig = [];
+    const mainAccount = f.source(f.main, 17n);
+    const inactiveAccount = f.source(f.inactive, 29n);
+    f.source(f.empty, 51n);
+    f.source(f.active, 63n);
+    const sources = [f.main.address, f.inactive.address];
+    const target = f.active.address;
+    const result = await f.run({ sourceWalletAddresses: sources, targetWalletAddress: target });
+    const destination = getAssociatedTokenAddressSync(f.mint, new PublicKey(target), false, TOKEN_2022_PROGRAM_ID);
+    assert.deepEqual(f.walletQueries, [{ eid: 17n, address: { $in: [...sources, target] } }]);
+    assert.deepEqual(f.ownerReads, sources);
+    assert.deepEqual(result.list.map((item) => item.address), sources);
+    assert.equal(result.targetWalletAddress, target);
+    assert.equal(Object.hasOwn(result, "mainWallet"), false);
+    assert.equal(result.destinationTokenAccount, destination.toBase58());
+    assert.deepEqual([result.total, result.success, result.totalDebitedRaw], [2, 2, "46"]);
+    assert.equal(f.transactions.length, 2);
+    f.transactions.forEach(({ instructions, payerKey }, index) => {
+      assert.equal(payerKey.toBase58(), sources[index]);
+      const transfer = decodeTransferCheckedInstruction(instructions[1], TOKEN_2022_PROGRAM_ID);
+      assert(transfer.keys.source.pubkey.equals([mainAccount, inactiveAccount][index]));
+      assert(transfer.keys.destination.pubkey.equals(destination));
+    });
+  });
+
+  it("rejects incomplete, empty, invalid, duplicate, or self-directed selection before locking", async () => {
+    const f = fixture();
+    const source = f.active.address;
+    const target = f.empty.address;
+    f.service.ctx.service.executeSwap.withBossFundsLock = () => assert.fail("invalid selection must not lock");
+    for (const [selection, message] of [
+      [{ sourceWalletAddresses: [source] }, /targetWalletAddress is required/],
+      [{ targetWalletAddress: target }, /non-empty array/],
+      [{ sourceWalletAddresses: null, targetWalletAddress: target }, /non-empty array/],
+      [{ sourceWalletAddresses: [], targetWalletAddress: target }, /non-empty array/],
+      [{ sourceWalletAddresses: [source], targetWalletAddress: null }, /targetWalletAddress is required/],
+      [{ sourceWalletAddresses: [source], targetWalletAddress: "invalid" }, /targetWalletAddress is invalid/],
+      [{ sourceWalletAddresses: ["invalid"], targetWalletAddress: target }, /sourceWalletAddresses\[0\] is invalid/],
+      [{ sourceWalletAddresses: [source, ` ${source} `], targetWalletAddress: target }, /duplicate/],
+      [{ sourceWalletAddresses: [target], targetWalletAddress: target }, /must not contain targetWalletAddress/],
+    ]) {
+      await assert.rejects(() => f.run(selection), { status: 400, message });
+    }
+  });
+
+  it("validates every selected wallet before accessing RPC or transferring", async () => {
+    const f = fixture();
+    const outsideBatch = wallet(4, true).address;
+    f.rpc.getAccountInfo = () => assert.fail("must validate selection before RPC");
+    for (const [target, sources, message] of [
+      [outsideBatch, [f.active.address], /active execution wallet/],
+      [f.inactive.address, [f.active.address], /active execution wallet/],
+      [f.main.address, [f.active.address, outsideBatch], /is not in the current batch/],
+    ]) {
+      await assert.rejects(() => f.run({ sourceWalletAddresses: sources, targetWalletAddress: target }), { status: 409, message });
+    }
+    assert.deepEqual(f.ownerReads, []);
+    assert.deepEqual(f.transactions, []);
+  });
 
   it("rejects ambiguous configuration or an unavailable recipient before RPC", async () => {
     for (const [change, message] of [
@@ -242,7 +323,7 @@ describe("wallet token sweep", () => {
     await assert.rejects(() => service.sweepToken(1, f.mint.toBase58()), { status: 409 });
   });
 
-  it("registers the POST route and invokes the sweep with only line and token", async () => {
+  it("keeps the POST route, forwards both modes and rejects mistyped fields", async () => {
     const routeCalls = [];
     const action = ExecuteSwapController.prototype.sweepToken;
     const handlers = new Proxy({ sweepToken: action }, { get: (object, key) => object[key] ?? (() => {}) });
@@ -250,10 +331,22 @@ describe("wallet token sweep", () => {
       controller: new Proxy({}, { get: () => handlers }) });
     assert(routeCalls.some(([path, handler]) => path === "/v1/execute/sweepToken" && handler === action));
     const f = fixture();
-    f.service.sweepToken = async (...args) => args;
-    const controller = controllerWith({ request: { body: { line: 1, token: f.mint.toBase58() } } }, f.service);
+    const token = f.mint.toBase58();
+    const headers = [];
+    const controller = controllerWith({ request: { body: { line: 1, token } },
+      set(...args) { headers.push(args); } }, f.service);
     await controller.sweepToken();
-    assert.deepEqual(controller.ctx.body, { code: 0, data: [1, f.mint.toBase58()] });
+    assert.equal(controller.ctx.body.code, 0);
+    assert.equal(controller.ctx.body.data.mainWallet, f.main.address);
+    const selection = { sourceWalletAddresses: [f.active.address], targetWalletAddress: f.empty.address };
+    controller.ctx.request.body = { line: 1, token, ...selection };
+    await controller.sweepToken();
+    assert.equal(controller.ctx.body.data.targetWalletAddress, f.empty.address);
+    assert.deepEqual(controller.ctx.body.data.list.map((item) => item.address), [f.active.address]);
+    assert.deepEqual(headers, [["Cache-Control", "no-store"], ["Cache-Control", "no-store"]]);
+    controller.ctx.request.body = { line: 1, token, sourceWalletAddress: f.active.address, targetWallet: f.empty.address };
+    await assert.rejects(() => controller.sweepToken(), { status: 400, message: /Use only/ });
+    assert.equal(f.walletQueries.length, 2);
   });
 
   it("changes the configured recipient without authorization but still rejects duplicate or invalid flags", async () => {

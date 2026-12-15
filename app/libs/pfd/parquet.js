@@ -10,6 +10,8 @@
  * 几十万行 swap 全部物化成对象数组。
  */
 
+const { open } = require("node:fs/promises");
+
 let libPromise = null;
 
 async function loadLib() {
@@ -32,10 +34,10 @@ async function loadLib() {
 }
 
 function toArrayBuffer(buffer) {
-  return buffer.buffer.slice(
-    buffer.byteOffset,
-    buffer.byteOffset + buffer.byteLength,
-  );
+  if (buffer.byteOffset === 0 && buffer.byteLength === buffer.buffer.byteLength) {
+    return buffer.buffer;
+  }
+  return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
 }
 
 // parquetSchema 返回的是 schema 树根节点，这里只取顶层列名（数据源是扁平结构）
@@ -67,37 +69,61 @@ async function readMetadata(buffer) {
 
 /**
  * 分块读取 parquet，按块把行数组交给 handler。
- * @param {Buffer} buffer
- * @param {string[]} columns 只读取需要的列，能显著省内存
+ * @param {Buffer|string} source 缓冲区或本地路径；采集用路径，不把整个小时读入内存
+ * @param {string[]} columns 只读取需要的列
  * @param {(rows: object[]) => (void|Promise<void>)} handler
  */
-async function readRows(buffer, columns, handler, options = {}) {
+async function readRows(source, columns, handler, options = {}) {
   const { hyparquet, compressors } = await loadLib();
-  const file = toArrayBuffer(buffer);
-  const metadata = hyparquet.parquetMetadata(file);
-  const numRows = Number(metadata.num_rows || 0);
-  const chunkSize = Math.max(1000, Number(options.chunkSize) || 100000);
-  const present = new Set(topLevelColumns(hyparquet, metadata));
-  const wanted = columns && columns.length ? columns.filter((c) => present.has(c)) : undefined;
+  const handle = typeof source === "string" ? await open(source, "r") : null;
+  try {
+    // 用同一个文件句柄做定位读。直接读进 ArrayBuffer，避免流分片再 concat 一份。
+    const file = handle ? {
+      byteLength: (await handle.stat()).size,
+      async slice(start, end) {
+        const length = (end ?? this.byteLength) - start;
+        const buffer = new ArrayBuffer(length);
+        const view = new Uint8Array(buffer);
+        let offset = 0;
+        while (offset < length) {
+          const { bytesRead } = await handle.read(view, offset, length - offset, start + offset);
+          if (!bytesRead) throw new Error("unexpected end of parquet file");
+          offset += bytesRead;
+        }
+        return buffer;
+      },
+    } : toArrayBuffer(source);
+    const metadata = handle ? await hyparquet.parquetMetadataAsync(file) : hyparquet.parquetMetadata(file);
+    const numRows = Number(metadata.num_rows || 0);
+    const chunkSize = Math.max(1, Math.floor(Number(options.chunkSize) || 20000));
+    const present = new Set(topLevelColumns(hyparquet, metadata));
+    const wanted = columns && columns.length ? columns.filter((c) => present.has(c)) : undefined;
 
-  let emitted = 0;
-  for (let start = 0; start < numRows; start += chunkSize) {
-    const end = Math.min(start + chunkSize, numRows);
-    const rows = await hyparquet.parquetReadObjects({
-      file,
-      columns: wanted,
-      rowStart: start,
-      rowEnd: end,
-      compressors,
-      rowFormat: "object",
-    });
-    if (rows && rows.length) {
-      emitted += rows.length;
-      await handler(rows);
+    let emitted = 0;
+    let groupStart = 0;
+    // 不跨物理行组分块，避免两个行组的列同时解码；复用 footer 元数据。
+    for (const group of metadata.row_groups) {
+      const groupEnd = groupStart + Number(group.num_rows);
+      for (let start = groupStart; start < groupEnd; start += chunkSize) {
+        const rows = await hyparquet.parquetReadObjects({
+          file,
+          metadata,
+          columns: wanted,
+          rowStart: start,
+          rowEnd: Math.min(start + chunkSize, groupEnd),
+          compressors,
+        });
+        if (rows.length) {
+          emitted += rows.length;
+          await handler(rows);
+        }
+      }
+      groupStart = groupEnd;
     }
+    return { numRows, emitted, columns: wanted || [...present] };
+  } finally {
+    if (handle) await handle.close();
   }
-
-  return { numRows, emitted, columns: wanted || [...present] };
 }
 
 module.exports = { readRows, readMetadata, toArrayBuffer };

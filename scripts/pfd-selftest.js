@@ -18,6 +18,8 @@ const assert = require("assert");
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
+const http = require("node:http");
+const { once } = require("node:events");
 
 const { readRows } = require("../app/libs/pfd/parquet");
 const {
@@ -306,7 +308,117 @@ async function checkIngestRetention() {
     assert.strictEqual(docs.get("pump_fun:historical").priceQuote, 2, "手动补数应保留同一历史区间内的后续更新");
     assert.strictEqual(manager._coverage.get("pump_fun").size, 1);
     assert.strictEqual((await manager.dailyIngest()).error, undefined);
-    assert.ok(logs.some((line) => line.includes(`采集内存 pid=${process.pid}`) && line.includes("heapUsed=") && line.includes("arrayBuffers=")));
+    assert.ok(logs.some((line) => line.includes(`采集内存 pid=${process.pid}`) &&
+      line.includes("heapUsed=") && line.includes("arrayBuffers=") && line.includes("sampledPeakRss=")));
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+async function checkHourStore(tmpDir, buffer) {
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    const hour = new URL(req.url, "http://127.0.0.1").searchParams.get("hour");
+    if (hour === "2") return res.end("not parquet");
+    if (hour === "3") {
+      res.writeHead(402, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "out of credits" }));
+    }
+    if (hour === "4") {
+      res.writeHead(200, { "Content-Length": buffer.length });
+      res.write(buffer.subarray(0, 4));
+      return setImmediate(() => res.destroy());
+    }
+    res.write(buffer.subarray(0, 13));
+    setImmediate(() => res.end(buffer.subarray(13)));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const cacheDir = path.join(tmpDir, "cache");
+  const store = new PfdStore({
+    apiKey: "offline", cacheDir, baseUrl: `http://127.0.0.1:${server.address().port}`, minIntervalMs: 0,
+  });
+  const date = "2026-01-01";
+  const exchange = "pump_fun";
+  try {
+    assert.strictEqual(await store.withHourFile(exchange, date, 1, { cacheOnly: true }, () => 1), null);
+    assert.strictEqual(requests, 0, "恢复尾窗时，缓存缺失不得发下载请求");
+    const copies = await Promise.all([store.getHour(exchange, date, 1), store.getHour(exchange, date, 1)]);
+    assert.deepStrictEqual(copies, [buffer, buffer]);
+    assert.strictEqual(requests, 1, "并发缓存未命中只下载一次");
+    assert.deepStrictEqual(await store.getHour(exchange, date, 1), buffer);
+    assert.strictEqual(store.stats.cacheHits, 1);
+    fs.writeFileSync(store.hourPath(exchange, date, 1), "broken cache");
+    assert.strictEqual(await store.withHourFile(exchange, date, 1, { cacheOnly: true }, () => 1), null);
+    assert.deepStrictEqual(await store.getHour(exchange, date, 1), buffer, "损坏缓存应自动重下");
+    assert.strictEqual(requests, 2);
+    const transient = await store.withHourFile(exchange, date, 0, { cache: false, force: true }, (file) => {
+      assert.deepStrictEqual(fs.readFileSync(file), buffer);
+      return file;
+    });
+    assert.ok(!fs.existsSync(transient) && !store.hasHour(exchange, date, 0), "临时文件处理后删除，不发布为缓存");
+    await assert.rejects(store.withHourFile(exchange, date, 0, { cache: false }, () => {
+      throw new Error("consumer failed");
+    }), /consumer failed/);
+    await assert.rejects(store.getHour(exchange, date, 2), { code: "PFD_BAD_FILE" });
+    await assert.rejects(store.getHour(exchange, date, 4));
+    await assert.rejects(store.getHour(exchange, date, 3), (error) =>
+      error.code === "PFD_NO_CREDITS" && /out of credits/.test(error.message),
+    );
+    await assert.rejects(store.getHour(exchange, date, 5), { code: "PFD_NO_CREDITS" });
+    assert.strictEqual(requests, 7, "额度耗尽后的重复请求在本地拦截");
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(store.hourPath(exchange, date, 1))), ["01.parquet"]);
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+}
+
+async function checkTailCache(file) {
+  const hour = 60 * 60 * 1000;
+  const realNow = Date.now;
+  // 文件名与合成数据的时间无关；选择一个近期小时槽，避免测试在整点附近跨小时。
+  const slotAt = Math.floor((baseTs * 1000 + 5 * 60 * 1000) / hour) * hour;
+  const iso = new Date(slotAt).toISOString();
+  const slot = { ts: slotAt, date: iso.slice(0, 10), hour: Number(iso.slice(11, 13)) };
+  const manager = new PfdManager({
+    baseDir: __dirname,
+    config: { pumpFunData: { apiKey: "offline", ingestAmm: false } },
+    logger: { info() {}, warn() {} },
+  });
+  let reads = 0;
+  let active = 0;
+  let peak = 0;
+  manager.store.withHourFile = async (exchange, date, hour, options, consume) => {
+    if (date !== slot.date || hour !== slot.hour) return null;
+    reads += 1;
+    peak = Math.max(peak, ++active);
+    try { return await consume(file); } finally { active -= 1; }
+  };
+  try {
+    const firstNow = baseTs * 1000 + 4 * 60 * 1000;
+    Date.now = () => firstNow;
+    const expected = [];
+    new HourAggregator("pump_fun", { onSwap: (trade) => expected.push(trade) }).addRows(rows);
+    // 采集保持现有字段口径（逐笔手续费此前未投影）。
+    expected.forEach((trade) => { trade.f = 0; });
+    await Promise.all([
+      manager._ingestSlot("pump_fun", slot, { persistIndex: false, cache: false }),
+      manager._ingestSlot("pump_fun", slot, { persistIndex: false, cache: false }),
+    ]);
+    assert.strictEqual(peak, 1, "同一进程不并发解码多个小时");
+    assert.deepStrictEqual([...manager._tailRecords()], expected, "重复刷新同一小时不得重复计数");
+
+    Date.now = () => Math.max(firstNow, slotAt + hour);
+    await manager._rebuildTail();
+    await manager._rebuildTail();
+    assert.strictEqual(reads, 3, "完整小时替换临时数据，已加载小时不再重复解码");
+    assert.deepStrictEqual(
+      buildTailStats(manager._tailRecords(), Date.now()), buildTailStats(expected, Date.now()),
+      "裁剪已过 15 分钟的钱包字段不改变成交指标",
+    );
+    Date.now = () => slotAt + 3 * hour;
+    assert.strictEqual(manager._tailCount(), 0, "过期小时整体释放");
   } finally {
     Date.now = realNow;
   }
@@ -341,31 +453,30 @@ async function main() {
     }
     return { name, type: "STRING", data: rows.map((row) => String(row[name] ?? "")) };
   });
-  const buffer = Buffer.from(parquetWriteBuffer({ columnData }));
+  const buffer = Buffer.from(parquetWriteBuffer({ columnData, rowGroupSize: 5 }));
   fs.writeFileSync(file, buffer);
   console.log(`✓ 生成测试 parquet：${file} (${buffer.length} bytes, ${rows.length} 行)`);
 
-  const transientStore = new PfdStore({ apiKey: "test", cacheDir: path.join(tmpDir, "cache") });
-  transientStore.request = async () => buffer;
-  await transientStore.getHour("pump_fun", "2026-01-01", 0, { force: true, cache: false });
-  assert.strictEqual(
-    transientStore.hasHour("pump_fun", "2026-01-01", 0),
-    false,
-    "当前小时临时下载不得写入完整小时缓存",
-  );
+  await checkHourStore(tmpDir, buffer);
 
   // ---- 1. 分块读取 + 聚合
   const trades = [];
   const aggregator = new HourAggregator("pump_fun", {
     onSwap: (record) => trades.push(record),
   });
+  const chunks = [];
   const result = await readRows(
-    fs.readFileSync(file),
+    file,
     Object.keys(rows[0]),
-    (chunk) => aggregator.addRows(chunk),
+    (chunk) => { chunks.push(chunk.length); aggregator.addRows(chunk); },
     { chunkSize: 3 },
   );
   assert.strictEqual(result.numRows, rows.length, "行数应与写入一致");
+  assert.strictEqual(result.emitted, rows.length);
+  assert.deepStrictEqual(chunks, [3, 2, 3], "分块不能跨物理行组");
+  const bufferResult = await readRows(buffer, Object.keys(rows[0]), () => {}, { chunkSize: 3 });
+  assert.deepStrictEqual(bufferResult, result, "文件和 Buffer 输入的解码结果一致");
+  await checkTailCache(file);
   console.log(`✓ 分块读取 ${result.numRows} 行，触发 ${trades.length} 笔 swap 回调`);
 
   const aggList = aggregator.finalize();

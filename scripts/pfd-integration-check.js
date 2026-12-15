@@ -152,10 +152,8 @@ async function main() {
 
   const t0 = Date.now();
   const aggregator = new HourAggregator("pump_fun");
-  const trades = [];
-  aggregator.onSwap = (record) => trades.push(record);
   const result = await readRows(
-    fs.readFileSync(cached.file),
+    cached.file,
     PUMP_FUN_COLUMNS,
     (rows) => aggregator.addRows(rows),
   );
@@ -212,7 +210,6 @@ async function main() {
 
   const manager = new PfdManager(app);
   manager._initPromise = Promise.resolve();
-  manager._tail = trades;
   manager._solUsd = async () => 200;
 
   const inList = await manager.queryList({

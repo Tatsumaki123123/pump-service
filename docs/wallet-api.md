@@ -23,20 +23,37 @@ POST /v1/execute/sweepToken
 Content-Type: application/json
 ```
 
-请求体只需要 `line`（正整数线路 ID）和 `token`（Solana Mint 地址，不是代币符号或 ATA）：
+`line` 为正整数线路 ID，`token` 为 Solana Mint 地址，不是代币符号或 ATA。接口支持两种模式：
+
+**定向归集：只转指定来源钱包的全部代币余额。**
+
+```json
+{
+  "line": 1,
+  "token": "<代币 Mint 地址>",
+  "sourceWalletAddresses": ["<来源钱包 A>", "<来源钱包 B>"],
+  "targetWalletAddress": "<目标钱包 C>"
+}
+```
+
+- `sourceWalletAddresses` 和 `targetWalletAddress` 必须同时传入。来源地址列表不能为空、不允许重复或包含目标地址；格式错误或未知字段返回 `400`，不会回退为全量归集。
+- 目标必须是该线路当前批次的活动执行钱包（可从 `POST /v1/execute/getWallets` 取 `address`）。来源可选该批次的活动钱包或仍属于该批次的非活动钱包。目标不在当前批次、未激活，或任一来源不在当前批次时返回 `409`，不会先转其他钱包。
+- 只查询和归集指定来源，按请求列表顺序执行。不依赖、不修改 `mainWallet` 和 `walletConfig`；原主钱包也可作为来源。`data.targetWalletAddress` 返回本次接收地址。
+
+**全量归集：只传 `line` 和 `token`，行为不变。**
 
 ```json
 { "line": 1, "token": "<代币 Mint 地址>" }
 ```
 
-用 `/v1/execute/updateLineData` 在线路现有的 `walletConfig` 中，为目标项增加布尔值 `"mainWallet": true`，保留该项其余配置。归集时必须恰好有一项为 `true`；按当前批次活动钱包的 `wid`、`_id` 排序与配置数组对应。活动钱包数量与配置长度不符时拒绝转账。
+此模式要求 `walletConfig` 中恰好一项为 `"mainWallet": true`，按当前批次活动钱包的 `wid`、`_id` 排序对应。活动钱包数与配置长度不一致时拒绝转账。扫描当前批次除主钱包外的执行钱包（含非活动钱包）。`data.mainWallet` 返回接收地址。
 
-应用层不校验归集请求的身份，接口会实际发起链上转账。请仅在受信任的内网开放该接口和线路配置接口，不要直接暴露到公网。
+**两种模式共用的规则：**
 
-- 扫描当前活动批次的其他执行钱包（含仍属于该批次的非活动钱包），不扫描历史批次、其他线路、`boss`、`firstWallet` 或 `lineBots`。主钱包与零余额钱包不发交易。
-- 归集指定 Mint 的所有非零代币账户（含非 ATA）；必要时为主钱包创建该 Mint 的 ATA。交易费和所需建账户租金由来源钱包支付；不自动补 SOL，也不关闭来源账户。
-- 支持常规 SPL Token 与可直接转账的 Token-2022。不可转让或带启用转账钩子的 Mint 会被拒绝，冻结账户会报告失败。代币如有链上转账费，主钱包净到账可能小于来源扣除量。
-- `data` 返回 `mainWallet`、`destinationTokenAccount`、`decimals`、`totalDebitedRaw` 和逐钱包的 `list`。原始整数金额使用十进制字符串。`success`、`skipped`、`failed`、`partial`、`unconfirmed` 为各状态钱包数量；每个 `accounts` 条目报告单笔金额、签名及状态。`code: 0` 不代表所有转账成功；若有 `unconfirmed`，应先按签名核对再重试。
+- 不处理历史批次、其他线路、`boss`、`firstWallet`、`lineBots` 或外部钱包。零余额钱包不发交易。应用层不校验归集请求的身份，接口会实际转移资产，仅在受信任的内网开放，不要直接暴露到公网。
+- 归集指定 Mint 的所有非零代币账户（含非 ATA）；必要时为目标钱包创建该 Mint 的 ATA。交易费和所需建账户租金由来源钱包支付；不自动补 SOL，也不关闭来源账户。
+- 支持常规 SPL Token 与可直接转账的 Token-2022。不可转让或带启用转账钩子的 Mint 会被拒绝，冻结账户会报告失败。代币如有链上转账费，目标钱包净到账可能小于来源扣除量。
+- `data` 还返回 `destinationTokenAccount`、`decimals`、`totalDebitedRaw` 和逐钱包的 `list`。原始整数金额使用十进制字符串。`success`、`skipped`、`failed`、`partial`、`unconfirmed` 为各状态钱包数量；每个 `accounts` 条目报告单笔金额、签名及状态。`code: 0` 不代表所有转账成功；若有 `unconfirmed`，应先按签名核对再重试。
 
 ## 0. 批量查询 SOL 余额
 

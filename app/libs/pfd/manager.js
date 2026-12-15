@@ -24,11 +24,13 @@ const {
   PUMP_FUN_COLUMNS,
   PUMP_AMM_COLUMNS,
 } = require("./indexer");
-const { buildTailStats, toAveToken, TAIL_RETENTION_MS } = require("./aveShape");
+const { buildTailStats, toAveToken, TAIL_RETENTION_MS, WALLET_WINDOW_MS } = require("./aveShape");
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const TOKEN_LOOKUP_BATCH = 1000;
+const TAIL_ONLY_COLUMNS = new Set(["action", "lamports_amount", "user_wallet"]);
+const INDEX_ONLY_COLUMNS = new Set(["token_creator", "token_total_supply", "name", "symbol", "uri"]);
 // 外盘在内存里筛，按 AMM 最新成交截取活跃候选
 const OUT_CANDIDATE_LIMIT = 5000;
 
@@ -201,7 +203,10 @@ class PfdManager {
     this.ingestRunning = false;
 
     this._coverage = new Map();
-    this._tail = [];
+    this._tailBySlot = new Map();
+    this._nextTailRefreshAt = 0;
+    this._tailRefresh = null;
+    this._ingestQueue = Promise.resolve();
     this._initPromise = null;
     this._currentHourFetchedAt = new Map();
     this._creditsUsedToday = { date: "", count: 0 };
@@ -249,11 +254,6 @@ class PfdManager {
     if (!this._coverage.has("pump_amm")) this._coverage.set("pump_amm", new Set());
 
     this.logger.info(`[pfd] ready: pump_fun hours=${this._coverage.get("pump_fun").size}`);
-
-    // 重建最近两小时的逐笔缓冲；优先用磁盘缓存，不写库。
-    await this._rebuildTail().catch((error) => {
-      this.logger.warn(`[pfd] rebuild tail failed: ${error.message}`);
-    });
   }
 
   _today() {
@@ -337,54 +337,73 @@ class PfdManager {
 
   // ---------------------------------------------------------------- 逐笔缓冲
 
-  _pushTail(record) {
-    // 回补历史小时时会产生大量「早就过期」的成交，直接丢弃，
-    // 否则缓冲会从几十万条涨到上千万条并且顺序被破坏
-    if (record.t < Date.now() - TAIL_RETENTION_MS) return;
-    this._tail.push(record);
-    const cutoff = Date.now() - TAIL_RETENTION_MS - 5 * 60 * 1000;
-    if (this._tail.length > 0 && this._tail[0].t < cutoff) {
-      let drop = 0;
-      while (drop < this._tail.length && this._tail[drop].t < cutoff) drop += 1;
-      this._tail.splice(0, drop);
+  _tailSlotKey(exchange, slot) {
+    return `${exchange}:${slot.ts}`;
+  }
+
+  _pruneTail(now = Date.now()) {
+    const cutoff = now - TAIL_RETENTION_MS;
+    for (const [key, entry] of this._tailBySlot) {
+      if (entry.ts + HOUR_MS <= cutoff) this._tailBySlot.delete(key);
     }
   }
 
-  async _rebuildTail() {
+  _tailCount() {
+    this._pruneTail();
+    let count = 0;
+    for (const { trades } of this._tailBySlot.values()) count += trades.length;
+    return count;
+  }
+
+  *_tailRecords() {
+    this._pruneTail();
+    const entries = [...this._tailBySlot.values()].sort((a, b) =>
+      Number(a.exchange === "pump_amm") - Number(b.exchange === "pump_amm") || a.ts - b.ts,
+    );
+    for (const { trades } of entries) yield* trades;
+  }
+
+  async _rebuildTail(sampleMemory) {
     if (!this.enabled) return;
-    this._tail = [];
     const now = Date.now();
-    const slots = slotsBetween(now - this.tailHours * HOUR_MS, now - HOUR_MS);
+    this._pruneTail(now);
+    const slots = slotsBetween(now - this.tailHours * HOUR_MS, now - HOUR_MS)
+      .filter((slot) => slot.ts + HOUR_MS > now - TAIL_RETENTION_MS);
     const exchanges = this.ingestAmm ? ["pump_fun", "pump_amm"] : ["pump_fun"];
     let loaded = 0;
     for (const exchange of exchanges) {
       for (const slot of slots) {
+        if (this._tailBySlot.get(this._tailSlotKey(exchange, slot))?.complete) continue;
         try {
-          // 命中磁盘缓存则免费；缺文件时补近期窗口，恢复重启后的成交指标
-          await this._ingestSlot(exchange, slot, { persistIndex: false });
-          loaded += 1;
+          // 仅恢复本地已缓存的小时，缺失小时由定时或显式采集负责。
+          if (await this._ingestSlot(exchange, slot, {
+            persistIndex: false, cacheOnly: true, sampleMemory,
+          })) loaded += 1;
         } catch (error) {
-          this.logger.warn(
-            `[pfd] 重建尾窗 ${exchange} ${slotKey(slot.date, slot.hour)} 失败: ${error.message}`,
-          );
+          this.logger.warn(`[pfd] 重建尾窗 ${exchange} ${slotKey(slot.date, slot.hour)} 失败: ${error.message}`);
         }
       }
     }
-    if (loaded) {
-      this.logger.info(
-        `[pfd] tail rebuilt from ${loaded} hour file(s), ${this._tail.length} trades`,
-      );
-    }
+    if (loaded) this.logger.info(`[pfd] tail rebuilt from ${loaded} hour file(s), ${this._tailCount()} trades`);
+  }
+
+  async _refreshTailFromCache() {
+    if (this._tailRefresh) return this._tailRefresh;
+    const now = Date.now();
+    if (now < this._nextTailRefreshAt) return;
+    this._nextTailRefreshAt = now + 60 * 1000;
+    this._tailRefresh = this._rebuildTail().finally(() => { this._tailRefresh = null; });
+    return this._tailRefresh;
   }
 
   // ---------------------------------------------------------------- 采集
 
-  async _persistSlotAggregates(exchange, list, options) {
+  async _persistSlotAggregates(exchange, items, options) {
     const Token = this.app.model.PfdToken;
     const since = options.tokenLookupCutoff ?? this._retentionCutoff();
     const isCreate = (item) => exchange === "pump_fun" && item.createAt > 0;
-    for (let start = 0; start < list.length; start += TOKEN_LOOKUP_BATCH) {
-      const batch = list.slice(start, start + TOKEN_LOOKUP_BATCH);
+    let count = 0;
+    const writeBatch = async (batch) => {
       const candidates = batch.filter((item) => !isCreate(item)).map((item) => item.token);
       // 只查当前批候选；内盘旧币和 AMM 都以已入库的 pump_fun token 为准。
       const found = candidates.length
@@ -401,30 +420,69 @@ class PfdManager {
           tokenLookupCutoff: since,
         });
       }
+    };
+    let batch = [];
+    for (const item of items) {
+      batch.push(item);
+      count += 1;
+      if (batch.length === TOKEN_LOOKUP_BATCH) {
+        await writeBatch(batch);
+        batch = [];
+      }
     }
+    if (batch.length) await writeBatch(batch);
+    return count;
   }
 
-  async _ingestSlot(exchange, slot, options = {}) {
-    const columns =
-      exchange === "pump_amm" ? PUMP_AMM_COLUMNS : PUMP_FUN_COLUMNS;
-
-    const buffer = await this.store.getHour(exchange, slot.date, slot.hour, {
-      force: Boolean(options.force),
-      cache: options.cache,
+  _ingestSlot(exchange, slot, options = {}) {
+    // 手动补数与定时采集可能在同一 worker 并发，避免同时解码多个文件。
+    const task = this._ingestQueue.then(() => {
+      if (options.cacheOnly && this._tailBySlot.get(this._tailSlotKey(exchange, slot))?.complete) return null;
+      return this._readSlot(exchange, slot, options);
     });
+    this._ingestQueue = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  async _readSlot(exchange, slot, options) {
+    const persistIndex = options.persistIndex !== false;
+    const now = Date.now();
+    const cutoff = now - TAIL_RETENTION_MS;
+    const walletSince = now - WALLET_WINDOW_MS;
+    const keepTail = slot.ts + HOUR_MS > cutoff;
+    const columns = exchange === "pump_amm" ? PUMP_AMM_COLUMNS : PUMP_FUN_COLUMNS;
+    const wanted = columns.filter((column) => {
+      if (!keepTail && TAIL_ONLY_COLUMNS.has(column)) return false;
+      if (!persistIndex && INDEX_ONLY_COLUMNS.has(column)) return false;
+      return column !== "user_wallet" || slot.ts + HOUR_MS > walletSince;
+    });
+    const trades = keepTail ? [] : null;
     const aggregator = new HourAggregator(exchange, {
-      onSwap: (record) => this._pushTail(record),
+      tailOnly: !persistIndex,
+      swapSince: cutoff,
+      walletSince,
+      onSwap: keepTail ? (record) => trades.push(record) : null,
     });
-    const result = await readRows(buffer, columns, (rows) =>
-      aggregator.addRows(rows),
+    const result = await this.store.withHourFile(exchange, slot.date, slot.hour, options, (file) =>
+      readRows(file, wanted, (rows) => {
+        options.sampleMemory?.();
+        aggregator.addRows(rows);
+        options.sampleMemory?.();
+      }),
     );
-    const list = aggregator.finalize();
-
-    if (options.persistIndex !== false) {
-      await this._persistSlotAggregates(exchange, list, options);
+    if (!result) return null;
+    const tokens = persistIndex ? await this._persistSlotAggregates(
+      exchange, aggregator.aggregates({ drain: true }), options,
+    ) : 0;
+    this._pruneTail();
+    const key = this._tailSlotKey(exchange, slot);
+    const complete = options.cache !== false;
+    if (trades && slot.ts + HOUR_MS > Date.now() - TAIL_RETENTION_MS &&
+        (complete || !this._tailBySlot.get(key)?.complete)) {
+      this._tailBySlot.set(key, { exchange, ts: slot.ts, complete, trades });
     }
-
-    return { ...result, tokens: list.length };
+    options.sampleMemory?.();
+    return { ...result, tokens };
   }
 
   /**
@@ -508,7 +566,9 @@ class PfdManager {
     const solUsd = persistIndex ? await this._solUsd() : 0;
     for (const slot of missing.slice(0, allow)) {
       try {
-        await this._ingestSlot(exchange, slot, { persistIndex, solUsd, tokenLookupCutoff });
+        await this._ingestSlot(exchange, slot, {
+          persistIndex, solUsd, tokenLookupCutoff, sampleMemory: options.sampleMemory,
+        });
         const key = slotKey(slot.date, slot.hour);
         done.push(key);
         pending.push(key);
@@ -587,6 +647,13 @@ class PfdManager {
     this.ingestRunning = true;
     const startedAt = Date.now();
     const memoryBefore = process.memoryUsage();
+    const sampledPeak = { ...memoryBefore };
+    const sampleMemory = () => {
+      const current = process.memoryUsage();
+      for (const key of ["rss", "heapUsed", "arrayBuffers"]) {
+        sampledPeak[key] = Math.max(sampledPeak[key], current[key]);
+      }
+    };
     try {
       await this.ready();
       const from = startedAt - this.warmDays * DAY_MS;
@@ -598,9 +665,10 @@ class PfdManager {
           order: "asc",
           maxFiles: this.dailyMaxFiles,
           refreshCurrentHour: false,
+          sampleMemory,
         });
       }
-      await this._rebuildTail().catch((error) => {
+      await this._rebuildTail(sampleMemory).catch((error) => {
         this.logger.warn(`[pfd] rebuild tail failed: ${error.message}`);
       });
       const pruned = await this.prune();
@@ -640,7 +708,10 @@ class PfdManager {
           `rss=${formatMb(memoryBefore.rss)}->${formatMb(after.rss)} ` +
           `heapUsed=${formatMb(memoryBefore.heapUsed)}->${formatMb(after.heapUsed)} ` +
           `arrayBuffers=${formatMb(memoryBefore.arrayBuffers)}->${formatMb(after.arrayBuffers)} ` +
-          `tailTrades=${this._tail.length}`,
+          `sampledPeakRss=${formatMb(Math.max(sampledPeak.rss, after.rss))} ` +
+          `sampledPeakHeap=${formatMb(Math.max(sampledPeak.heapUsed, after.heapUsed))} ` +
+          `sampledPeakArrayBuffers=${formatMb(Math.max(sampledPeak.arrayBuffers, after.arrayBuffers))} ` +
+          `tailTrades=${this._tailCount()}`,
       );
     }
   }
@@ -839,8 +910,9 @@ class PfdManager {
       return { list: [], solUsd, scanned: 0, mcapFilterSkipped, explain };
     }
 
+    await this._refreshTailFromCache();
     const mintFilter = new Set(rows.map((row) => row.token));
-    const statsMap = buildTailStats(this._tail, Date.now(), mintFilter);
+    const statsMap = buildTailStats(this._tailRecords(), Date.now(), mintFilter);
 
     // 把本次返回里还没有图标的 token 丢到后台异步解析，下轮请求就能带上
     this.icons.enqueue(rows);
@@ -990,7 +1062,7 @@ class PfdManager {
         usedToday: this._creditsUsedToday.count,
         dailyBudget: this.dailyCreditBudget,
       },
-      tailTrades: this._tail.length,
+      tailTrades: this._tailCount(),
       icons: { ...this.icons.stats, queued: this.icons.queue.length },
       downloadStats: this.store.stats,
       lastIngest: this.lastIngest,

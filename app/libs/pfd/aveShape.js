@@ -9,6 +9,7 @@
 const { WSOL, USDC, USDT } = require("./indexer");
 
 const TAIL_RETENTION_MS = 2 * 60 * 60 * 1000;
+const WALLET_WINDOW_MS = 15 * 60 * 1000;
 const LOGO_BASE = process.env.AVE_LOGO_URL || "https://www.iconaves.com/";
 
 /**
@@ -23,7 +24,7 @@ function quoteLogoUrl(quoteMint) {
 
 /**
  * 从最近两小时的逐笔缓冲里算 5m/15m/1h 指标。
- * @param {Array} trades 形如 { m, t, b, q, p, f, w, k }
+ * @param {Iterable<object>} trades 形如 { m, t, b, q, p, f, w, k }
  * @param {number} nowMs
  * @param {Set<string>} [mintFilter] 只算这些 token，省一次遍历
  */
@@ -31,11 +32,10 @@ function buildTailStats(trades, nowMs, mintFilter) {
   const out = new Map();
   const from = nowMs - TAIL_RETENTION_MS;
   const t5 = nowMs - 5 * 60 * 1000;
-  const t15 = nowMs - 15 * 60 * 1000;
+  const t15 = nowMs - WALLET_WINDOW_MS;
   const t1h = nowMs - 60 * 60 * 1000;
 
-  for (let index = 0; index < trades.length; index += 1) {
-    const trade = trades[index];
+  for (const trade of trades) {
     if (trade.t < from) continue;
     if (mintFilter && !mintFilter.has(trade.m)) continue;
 
@@ -161,4 +161,4 @@ function toAveToken(row, context = {}) {
   return base;
 }
 
-module.exports = { buildTailStats, toAveToken, percentChange, TAIL_RETENTION_MS };
+module.exports = { buildTailStats, toAveToken, percentChange, TAIL_RETENTION_MS, WALLET_WINDOW_MS };
